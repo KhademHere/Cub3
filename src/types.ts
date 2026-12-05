@@ -110,6 +110,8 @@ export interface ScrambleProgress {
 }
 
 export interface SolveProgress {
+  /** 1-based index of the currently executing solve move. */
+  currentMoveNumber: number;
   /** Moves remaining including the currently executing move. */
   remainingMoves: number;
   totalMoves: number;
@@ -127,6 +129,8 @@ export interface MachineSnapshot {
   isScrambling: boolean;
   isStoppingScramble: boolean;
   isSolving: boolean;
+  isComputingSolve: boolean;
+  showComputingStatus: boolean;
   isSolvedBadge: boolean;
   primaryButtonLabel: string;
   primaryButtonDisabled: boolean;

@@ -183,6 +183,7 @@ function buildMoveSteps(
     ];
   }
   if (spec.face === 'U') {
+    const uToSideDur = spec.isHalfTurn ? 0.38 : 0.32;
     if (isDomino) {
       // Domino has no y=0 middle slice (cut plane sits at y=0). Once Right clamps +Y,
       // Left shifts cleanly -36mm down onto the stationary bottom layer (y = -0.5) so
@@ -192,9 +193,9 @@ function buildMoveSteps(
         {kind: 'u_to_top', duration: 0.32},
         {kind: 'u_clamp_top', duration: 0.14},
         {kind: 'u_left_shift_down', duration: 0.24},
-        {kind: 'u_twist', duration: 0.3, isTwist: true},
+        {kind: 'u_twist', duration: twistDur, isTwist: true},
         {kind: 'u_release_top', duration: 0.14},
-        {kind: 'u_to_side', duration: 0.32},
+        {kind: 'u_to_side', duration: uToSideDur},
         {kind: 'u_clamp_side', duration: 0.14},
         {kind: 'u_left_shift_up', duration: 0.24},
       ];
@@ -203,13 +204,14 @@ function buildMoveSteps(
       {kind: 'u_open_right', duration: 0.14},
       {kind: 'u_to_top', duration: 0.32},
       {kind: 'u_clamp_top', duration: 0.14},
-      {kind: 'u_twist', duration: 0.3, isTwist: true},
+      {kind: 'u_twist', duration: twistDur, isTwist: true},
       {kind: 'u_release_top', duration: 0.14},
-      {kind: 'u_to_side', duration: 0.32},
+      {kind: 'u_to_side', duration: uToSideDur},
       {kind: 'u_clamp_side', duration: 0.14},
     ];
   }
   if (spec.face === 'D') {
+    const dToSideDur = spec.isHalfTurn ? 0.38 : 0.32;
     if (isDomino) {
       return [
         {kind: 'd_flip_cube', duration: 0.34},
@@ -217,9 +219,9 @@ function buildMoveSteps(
         {kind: 'd_to_top', duration: 0.32},
         {kind: 'd_clamp_top', duration: 0.14},
         {kind: 'd_left_shift_down', duration: 0.24},
-        {kind: 'd_twist', duration: 0.3, isTwist: true},
+        {kind: 'd_twist', duration: twistDur, isTwist: true},
         {kind: 'd_release_top', duration: 0.14},
-        {kind: 'd_to_side', duration: 0.32},
+        {kind: 'd_to_side', duration: dToSideDur},
         {kind: 'd_clamp_side', duration: 0.14},
         {kind: 'd_left_shift_up', duration: 0.24},
         {kind: 'd_unflip_cube', duration: 0.34},
@@ -230,9 +232,9 @@ function buildMoveSteps(
       {kind: 'd_open_right', duration: 0.14},
       {kind: 'd_to_top', duration: 0.32},
       {kind: 'd_clamp_top', duration: 0.14},
-      {kind: 'd_twist', duration: 0.3, isTwist: true},
+      {kind: 'd_twist', duration: twistDur, isTwist: true},
       {kind: 'd_release_top', duration: 0.14},
-      {kind: 'd_to_side', duration: 0.32},
+      {kind: 'd_to_side', duration: dToSideDur},
       {kind: 'd_clamp_side', duration: 0.14},
       {kind: 'd_unflip_cube', duration: 0.34},
     ];
@@ -446,6 +448,8 @@ export class RoboticsChoreography {
   private solveTotalMoves = 0;
   private speedMultiplier: MotionSpeed = 1;
   private pendingClearHistory = false;
+  private computingSolve = false;
+  private showComputingStatus = false;
 
   // Scratch vectors to prevent GC allocations during 60fps evaluation
   private readonly _leftPos: Vec3 = {x: 0, y: 0, z: 0};
@@ -485,7 +489,28 @@ export class RoboticsChoreography {
   }
 
   isBusy(): boolean {
-    return isMachineBusy(this.state);
+    return isMachineBusy(this.state) || this.computingSolve;
+  }
+
+  isComputingSolve(): boolean {
+    return this.computingSolve;
+  }
+
+  /**
+   * Locks action controls cleanly while an asynchronous optimal solver job is running.
+   * `showStatus` is delayed (> 50ms) so fast solves feel instantaneous without HUD flicker.
+   */
+  setComputingSolve(computing: boolean, showStatus = false): void {
+    const nextShow = computing && showStatus;
+    if (
+      this.computingSolve === computing &&
+      this.showComputingStatus === nextShow
+    ) {
+      return;
+    }
+    this.computingSolve = computing;
+    this.showComputingStatus = nextShow;
+    this.notify();
   }
 
   isHolding(): boolean {
@@ -522,9 +547,11 @@ export class RoboticsChoreography {
    * - If in `STANDBY`, smoothly animates the swap directly on the resting pad.
    */
   requestPuzzleSwitch(target: PuzzleType): boolean {
-    if (this.isBusy() || target === this.puzzleType) {
+    if (isMachineBusy(this.state) || target === this.puzzleType) {
       return false;
     }
+    this.computingSolve = false;
+    this.showComputingStatus = false;
     this.pendingMoveQueue = null;
     this.pendingContinuousScramble = false;
     this.pendingSolveQueue = null;
@@ -581,12 +608,14 @@ export class RoboticsChoreography {
     const isStoppingScramble = isScrambling && this.stopScrambleRequested;
     const isSolving = this.state === 'SOLVING';
     const isCelebrating = this.state === 'CELEBRATING';
+    const isComputingSolve = this.computingSolve;
+    const showComputingStatus = this.computingSolve && this.showComputingStatus;
     const isAutoLiftingToScramble =
       (this.pendingContinuousScramble || this.pendingMoveQueue !== null) &&
-      this.isBusy() &&
+      isMachineBusy(this.state) &&
       !isScrambling;
     const isAutoLiftingToSolve =
-      this.pendingSolveQueue !== null && this.isBusy() && !isSolving;
+      this.pendingSolveQueue !== null && isMachineBusy(this.state) && !isSolving;
 
     let scrambleProgress: ScrambleProgress | null = null;
     let solveProgress: SolveProgress | null = null;
@@ -615,7 +644,14 @@ export class RoboticsChoreography {
           ? '3x3x2 DOMINO'
           : null;
 
-    if (isScrambling && this.currentMoveSpec) {
+    if (isComputingSolve) {
+      if (showComputingStatus) {
+        statusLabel = 'COMPUTING OPTIMAL SOLVE...';
+      }
+      solveButtonLabel = 'Solving...';
+      solveButtonDisabled = true;
+      scrambleButtonDisabled = true;
+    } else if (isScrambling && this.currentMoveSpec) {
       const moveNumber = this.currentTurnId;
       scrambleProgress = {
         moveNumber,
@@ -627,24 +663,31 @@ export class RoboticsChoreography {
         scrambleButtonLabel = 'Stopping...';
         scrambleButtonMode = 'busy';
         scrambleButtonDisabled = true;
+        solveButtonDisabled = true;
       } else {
         statusLabel = `SCRAMBLING • Move ${moveNumber} (${this.currentMoveSpec.notation})`;
         scrambleButtonLabel = 'Stop Scramble';
         scrambleButtonMode = 'stop';
         scrambleButtonDisabled = false;
+        // Allow clicking Auto-Solve mid-scramble (In-Flight Move Guard finishes current turn first)
+        solveButtonDisabled = false;
       }
     } else if (isSolving && this.currentMoveSpec) {
+      const currentMoveNumber = Math.min(
+        this.solveTotalMoves,
+        this.currentMoveIndex + 1,
+      );
       const remainingMoves = Math.max(
         1,
         this.moveQueue.length - this.currentMoveIndex,
       );
       solveProgress = {
+        currentMoveNumber,
         remainingMoves,
         totalMoves: this.solveTotalMoves,
         currentMove: this.currentMoveSpec.notation,
       };
-      const unit = remainingMoves === 1 ? 'move' : 'moves';
-      statusLabel = `SOLVING • ${remainingMoves} ${unit} left (${this.currentMoveSpec.notation})`;
+      statusLabel = `SOLVING • Move ${currentMoveNumber} / ${this.solveTotalMoves} (${this.currentMoveSpec.notation})`;
       solveButtonLabel = 'Solving...';
       solveButtonDisabled = true;
     } else if (isCelebrating) {
@@ -696,13 +739,15 @@ export class RoboticsChoreography {
       state: this.state,
       puzzleType: this.puzzleType,
       statusLabel,
-      ledMode: getArmLedMode(this.state),
+      ledMode: isComputingSolve ? 'solving' : getArmLedMode(this.state),
       isBusy: this.isBusy(),
       isHolding: this.isHolding(),
       isScrambled: this.scrambledFlag,
       isScrambling,
       isStoppingScramble,
       isSolving,
+      isComputingSolve,
+      showComputingStatus,
       isSolvedBadge,
       primaryButtonLabel,
       primaryButtonDisabled: this.isBusy(),
@@ -711,7 +756,7 @@ export class RoboticsChoreography {
       scrambleButtonDisabled,
       solveButtonLabel,
       solveButtonDisabled,
-      puzzleSwitcherDisabled: this.isBusy(),
+      puzzleSwitcherDisabled: isMachineBusy(this.state),
       speedMultiplier: this.speedMultiplier,
       phaseProgress,
       scrambleProgress,
@@ -733,6 +778,7 @@ export class RoboticsChoreography {
    * Cleanly ignored while any animation, scramble, solve, or swap is mid-flight.
    */
   triggerPrimaryAction(): boolean {
+    if (this.computingSolve) return false;
     if (this.state === 'STANDBY') {
       this.pendingMoveQueue = null;
       this.pendingContinuousScramble = false;
@@ -833,30 +879,44 @@ export class RoboticsChoreography {
     }
 
     const solution = computeOptimizedSolution(moveHistory, this.puzzleType);
+    return this.startPrecomputedSolve(solution);
+  }
+
+  /**
+   * Executes a precomputed, virtually verified optimal solution sequence
+   * (automatically lifting first if in STANDBY, or reporting solved immediately
+   * with zero arm motion when `solution.length === 0`).
+   */
+  startPrecomputedSolve(solution: readonly CubeMoveNotation[]): boolean {
+    this.computingSolve = false;
+    this.showComputingStatus = false;
+
+    if (isMachineBusy(this.state)) {
+      this.notify();
+      return false;
+    }
+
     if (solution.length === 0) {
       this.scrambledFlag = false;
       this.justSolvedFlag = true;
       this.totalCommittedMoves = 0;
       this.solveTotalMoves = 0;
       this.pendingClearHistory = true;
-      if (this.state === 'HOLDING') {
-        this.transitionTo('CELEBRATING');
-      } else {
-        this.notify();
-      }
+      this.notify();
       return true;
     }
 
+    const queue = [...solution];
     if (this.state === 'STANDBY') {
       this.pendingContinuousScramble = false;
       this.pendingMoveQueue = null;
       this.pendingPuzzleSwap = null;
-      this.pendingSolveQueue = solution;
+      this.pendingSolveQueue = queue;
       this.transitionTo('APPROACHING');
       return true;
     }
     if (this.state === 'HOLDING') {
-      this.startSolveSequence(solution);
+      this.startSolveSequence(queue);
       return true;
     }
     return false;
@@ -880,7 +940,7 @@ export class RoboticsChoreography {
       if (solvedNow) {
         clearHistoryOnFinish = true;
       }
-    } else if (this.isBusy()) {
+    } else if (isMachineBusy(this.state)) {
       this.phaseElapsed += scaledDt;
       const result = this.advancePhasesIfComplete(committedMoves);
       if (result.didSolveMove) {
@@ -2450,7 +2510,7 @@ export class RoboticsChoreography {
     let commitPuzzleSwap: PuzzleType | null = null;
 
     while (
-      this.isBusy() &&
+      isMachineBusy(this.state) &&
       this.state !== 'SCRAMBLING' &&
       this.state !== 'SOLVING'
     ) {

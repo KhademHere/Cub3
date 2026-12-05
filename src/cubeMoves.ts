@@ -6,8 +6,10 @@ export type CubeFace = 'U' | 'D' | 'L' | 'R' | 'F' | 'B';
 export type CubeMoveNotation =
   | 'U'
   | "U'"
+  | 'U2'
   | 'D'
   | "D'"
+  | 'D2'
   | 'L'
   | "L'"
   | 'L2'
@@ -32,7 +34,7 @@ export interface CubeMoveSpec {
   angleRad: number;
   /** True for prime (counter-clockwise) quarter-turn moves. */
   prime: boolean;
-  /** True for 180-degree half-turn moves (L2, R2, F2, B2). */
+  /** True for 180-degree half-turn moves (U2, D2, L2, R2, F2, B2). */
   isHalfTurn: boolean;
 }
 
@@ -52,8 +54,10 @@ export const ALL_FACES: readonly CubeFace[] = ['U', 'D', 'L', 'R', 'F', 'B'];
 export const DOMINO_MOVES: readonly CubeMoveNotation[] = [
   'U',
   "U'",
+  'U2',
   'D',
   "D'",
+  'D2',
   'L2',
   'R2',
   'F2',
@@ -90,25 +94,45 @@ export const MOVE_SPECS: Record<CubeMoveNotation, CubeMoveSpec> = (() => {
       isHalfTurn: false,
     };
 
-    if (face === 'L' || face === 'R' || face === 'F' || face === 'B') {
-      const halfNotation = `${face}2` as CubeMoveNotation;
-      specs[halfNotation] = {
-        notation: halfNotation,
-        face,
-        axis: meta.axis,
-        layer: meta.layer,
-        quarterTurns: 2,
-        angleRad: cw * Math.PI,
-        prime: false,
-        isHalfTurn: true,
-      };
-    }
+    const halfNotation = `${face}2` as CubeMoveNotation;
+    // Use -Math.PI for D2 so the inverted right wrist lands cleanly at -Math.PI
+    // without an extra 360-degree unwind during d_to_side.
+    const halfAngle = face === 'D' ? -Math.PI : cw * Math.PI;
+    specs[halfNotation] = {
+      notation: halfNotation,
+      face,
+      axis: meta.axis,
+      layer: meta.layer,
+      quarterTurns: 2,
+      angleRad: halfAngle,
+      prime: false,
+      isHalfTurn: true,
+    };
   }
   return specs;
 })();
 
 export function getMoveSpec(notation: CubeMoveNotation): CubeMoveSpec {
   return MOVE_SPECS[notation];
+}
+
+export function isValidCubeMove(token: string): token is CubeMoveNotation {
+  return Object.prototype.hasOwnProperty.call(MOVE_SPECS, token);
+}
+
+/** Parses a whitespace-delimited Singmaster move string into validated CubeMoveNotation tokens. */
+export function parseSingmasterMoves(alg: string): CubeMoveNotation[] {
+  const trimmed = alg.trim();
+  if (!trimmed) return [];
+  const tokens = trimmed.split(/\s+/);
+  const moves: CubeMoveNotation[] = [];
+  for (const token of tokens) {
+    if (!isValidCubeMove(token)) {
+      throw new Error(`Unsupported cube move token: "${token}"`);
+    }
+    moves.push(token);
+  }
+  return moves;
 }
 
 export function getInverseMove(notation: CubeMoveNotation): CubeMoveNotation {
@@ -272,9 +296,8 @@ export function optimizeMoveSequence(
           reduced.push(face as CubeMoveNotation);
         } else if (mod === 2) {
           const emitHalfTurn =
-            face !== 'U' &&
-            face !== 'D' &&
-            (puzzleType === 'domino' || faceHadHalfTurn.get(face) === true);
+            (face !== 'U' && face !== 'D' && puzzleType === 'domino') ||
+            faceHadHalfTurn.get(face) === true;
           if (emitHalfTurn) {
             reduced.push(`${face}2` as CubeMoveNotation);
           } else {

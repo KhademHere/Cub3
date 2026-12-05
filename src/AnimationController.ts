@@ -5,6 +5,7 @@ import {getMoveSpec, type CubeMoveNotation} from './cubeMoves';
 import type {RoboticArm} from './RoboticArm';
 import type {RubiksCube} from './RubiksCube';
 import type {ServoAudio} from './ServoAudio';
+import {CubeSolverService, PuzzleShadowState} from './solver';
 import type {
   MachineSnapshot,
   MachineState,
@@ -20,10 +21,13 @@ export interface AnimationControllerConfig {
   audio: ServoAudio;
 }
 
+const COMPUTING_STATUS_DELAY_MS = 50;
+
 /**
  * Coordinates the RoboticsChoreography state machine with the 3D RoboticArms,
- * RubiksCube (Classic 3x3 & Metallic Mirror Cube) face-turn pivot engine,
- * dynamic tabletop contact shadow, and procedural servo audio.
+ * RubiksCube (Classic 3x3, Mirror Cube, 3x3x2 Domino Cuboid) face-turn pivot engine,
+ * shadow logical state + optimal solver service, dynamic tabletop contact shadow,
+ * and procedural servo audio.
  */
 export class AnimationController {
   public readonly choreography: RoboticsChoreography;
@@ -32,10 +36,20 @@ export class AnimationController {
   private readonly rubiksCube: RubiksCube;
   private readonly cubeShadowMesh: THREE.Mesh;
   private readonly audio: ServoAudio;
+  private readonly shadowState: PuzzleShadowState;
+  private readonly solver: CubeSolverService;
 
   private lastState: MachineState = 'STANDBY';
   private activeTurnId = -1;
   private unsubscribeAudio: () => void;
+
+  // Race-free async solver & In-Flight Move Guard coordination
+  private solveRequestId = 0;
+  private pendingAutoSolveAfterTurn = false;
+  private computingBannerTimer: ReturnType<typeof setTimeout> | null = null;
+  private prewarmTimer: ReturnType<typeof setTimeout> | null = null;
+  private prewarmRafId: number | null = null;
+  private disposed = false;
 
   constructor(config: AnimationControllerConfig) {
     this.leftArm = config.leftArm;
@@ -43,6 +57,9 @@ export class AnimationController {
     this.rubiksCube = config.rubiksCube;
     this.cubeShadowMesh = config.cubeShadowMesh;
     this.audio = config.audio;
+
+    this.shadowState = new PuzzleShadowState(this.rubiksCube.getPuzzleType());
+    this.solver = new CubeSolverService();
 
     this.choreography = new RoboticsChoreography();
     this.choreography.syncPuzzleBounds(this.rubiksCube.getBoundsSnapshot());
@@ -58,6 +75,9 @@ export class AnimationController {
 
     // Apply initial poised standby pose immediately on frame 0
     this.applyFrame(this.choreography.evaluateFrame(), 0.016);
+
+    // Pre-warm the Kociemba solver Web Worker silently after first render so boot never blocks
+    this.scheduleSolverPrewarm();
   }
 
   getSnapshot(): MachineSnapshot {
@@ -79,11 +99,15 @@ export class AnimationController {
   }
 
   /**
-   * Switches between `'classic'` (Classic 3x3) and `'mirror'` (Metallic Mirror Cube).
-   * Automatically executes Put Down first if currently held, then performs a smooth swap.
+   * Switches between Classic 3x3, Mirror Cube, and 3x3x2 Domino Cuboid.
+   * Cancels any pending solver computation cleanly before swapping.
    */
   requestPuzzleSwitch(target: PuzzleType): boolean {
     this.audio.unlock();
+    if (target === this.choreography.getPuzzleType()) {
+      return false;
+    }
+    this.cancelPendingSolve();
     return this.choreography.requestPuzzleSwitch(target);
   }
 
@@ -93,6 +117,9 @@ export class AnimationController {
    */
   toggleScramble(): boolean {
     this.audio.unlock();
+    if (this.pendingAutoSolveAfterTurn) {
+      this.pendingAutoSolveAfterTurn = false;
+    }
     return this.choreography.toggleScramble();
   }
 
@@ -111,13 +138,41 @@ export class AnimationController {
   }
 
   /**
-   * Reads the accumulated moveHistory from RubiksCube, computes an optimized
-   * deterministic solution, and executes it (auto-lifting first if in STANDBY).
+   * Launches the state-based optimal Auto-Solve engine with an In-Flight Move Guard:
+   * - If a scramble turn is mid-flight, finishes that atomic turn and syncs shadow state first.
+   * - If already solved (0 moves), immediately reports solved without moving the arms.
+   * - Otherwise computes a verified ~15-22 move optimal solution off the main thread.
    */
   triggerAutoSolve(): boolean {
     this.audio.unlock();
-    const history = this.rubiksCube.getMoveHistory();
-    return this.choreography.triggerAutoSolve(history);
+    if (this.choreography.isComputingSolve() || this.pendingAutoSolveAfterTurn) {
+      return false;
+    }
+
+    const state = this.choreography.getState();
+
+    // In-Flight Move Guard: let active atomic scramble turn finish & sync shadowState first
+    if (state === 'SCRAMBLING') {
+      this.pendingAutoSolveAfterTurn = true;
+      const stopping = this.choreography.requestStopScramble();
+      if (!stopping) {
+        this.pendingAutoSolveAfterTurn = false;
+        return false;
+      }
+      return true;
+    }
+
+    if (state !== 'STANDBY' && state !== 'HOLDING') {
+      return false;
+    }
+
+    if (this.shadowState.isSolved()) {
+      this.rubiksCube.clearMoveHistory();
+      return this.choreography.startPrecomputedSolve([]);
+    }
+
+    this.launchOptimalSolve();
+    return true;
   }
 
   /** Updates live playback speed multiplier (0.5x, 1x, 2x) even mid-sequence. */
@@ -144,6 +199,71 @@ export class AnimationController {
     this.applyFrame(frame, safeDt);
   }
 
+  private scheduleSolverPrewarm(): void {
+    if (typeof window === 'undefined' || typeof requestAnimationFrame === 'undefined') {
+      return;
+    }
+    this.prewarmRafId = requestAnimationFrame(() => {
+      this.prewarmRafId = null;
+      if (this.disposed) return;
+      this.prewarmTimer = setTimeout(() => {
+        this.prewarmTimer = null;
+        if (!this.disposed) {
+          this.solver.prewarm();
+        }
+      }, 150);
+    });
+  }
+
+  private clearComputingBannerTimer(): void {
+    if (this.computingBannerTimer !== null) {
+      clearTimeout(this.computingBannerTimer);
+      this.computingBannerTimer = null;
+    }
+  }
+
+  private cancelPendingSolve(): void {
+    this.pendingAutoSolveAfterTurn = false;
+    this.solveRequestId += 1;
+    this.clearComputingBannerTimer();
+    this.solver.cancelPendingJobs();
+    if (this.choreography.isComputingSolve()) {
+      this.choreography.setComputingSolve(false, false);
+    }
+  }
+
+  private launchOptimalSolve(): void {
+    const requestId = ++this.solveRequestId;
+    const stateSnapshot = this.shadowState.clone();
+    const fallbackHistory = [...this.rubiksCube.getMoveHistory()];
+
+    if (stateSnapshot.isSolved()) {
+      this.rubiksCube.clearMoveHistory();
+      this.choreography.startPrecomputedSolve([]);
+      return;
+    }
+
+    this.choreography.setComputingSolve(true, false);
+    this.clearComputingBannerTimer();
+    this.computingBannerTimer = setTimeout(() => {
+      this.computingBannerTimer = null;
+      if (!this.disposed && requestId === this.solveRequestId) {
+        this.choreography.setComputingSolve(true, true);
+      }
+    }, COMPUTING_STATUS_DELAY_MS);
+
+    void this.solver.solve(stateSnapshot, fallbackHistory).then((result) => {
+      this.clearComputingBannerTimer();
+      if (this.disposed || requestId !== this.solveRequestId || result.cancelled) {
+        return;
+      }
+      if (result.moves.length === 0) {
+        this.rubiksCube.clearMoveHistory();
+      }
+      this.choreography.startPrecomputedSolve(result.moves);
+    });
+  }
+
   private applyFrame(
     frame: ReturnType<RoboticsChoreography['evaluateFrame']>,
     dt: number,
@@ -153,7 +273,9 @@ export class AnimationController {
     // 0. Rebuild puzzle geometry mid-swap while scaled down to 0 and immediately sync new bounds
     if (activeFrame.commitPuzzleSwap) {
       this.activeTurnId = -1;
+      this.cancelPendingSolve();
       this.rubiksCube.setPuzzleType(activeFrame.commitPuzzleSwap);
+      this.shadowState.reset(activeFrame.commitPuzzleSwap);
       this.choreography.syncPuzzleBounds(this.rubiksCube.getBoundsSnapshot());
       activeFrame = this.choreography.evaluateFrame();
       this.audio.playLayerLockClick();
@@ -170,15 +292,27 @@ export class AnimationController {
           this.rubiksCube.commitActiveMove(recordHistory);
           this.activeTurnId = -1;
         }
+        this.shadowState.applyMove(completedMove);
         this.audio.playLayerLockClick();
       }
       // Measure live asymmetric outer surface extents immediately after cubies snap to grid
       this.choreography.syncPuzzleBounds(this.rubiksCube.getBoundsSnapshot());
     }
 
-    // 2. Clear accumulated moveHistory once Auto-Solve completes & verify zero-drift solved state
+    // 2. Clear accumulated moveHistory & reset shadow state once Auto-Solve completes
     if (activeFrame.clearHistoryOnFinish) {
       this.rubiksCube.clearMoveHistory();
+      this.shadowState.reset(this.rubiksCube.getPuzzleType());
+    }
+
+    // 2b. In-Flight Move Guard handoff: once stopping scramble settles in HOLDING, solve synced state
+    if (
+      this.pendingAutoSolveAfterTurn &&
+      activeFrame.snapshot.state === 'HOLDING'
+    ) {
+      this.pendingAutoSolveAfterTurn = false;
+      this.launchOptimalSolve();
+      activeFrame = this.choreography.evaluateFrame();
     }
 
     // 3. Drive live active face-turn pivot in exact lockstep with the twisting gripper wrist
@@ -222,6 +356,18 @@ export class AnimationController {
   }
 
   dispose(): void {
+    this.disposed = true;
+    if (this.prewarmRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
+      cancelAnimationFrame(this.prewarmRafId);
+      this.prewarmRafId = null;
+    }
+    if (this.prewarmTimer !== null) {
+      clearTimeout(this.prewarmTimer);
+      this.prewarmTimer = null;
+    }
+    this.cancelPendingSolve();
+    this.solver.dispose();
     this.unsubscribeAudio();
   }
 }
+

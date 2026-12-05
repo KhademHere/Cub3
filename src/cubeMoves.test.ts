@@ -21,6 +21,14 @@ import {
   MIRROR_LAYER_UNITS,
   RubiksCube,
 } from './RubiksCube';
+import {
+  CubeSolverService,
+  DOMINO_SOLVER_MOVES,
+  PuzzleShadowState,
+  simplifyDominoMoves,
+  solveDominoState,
+  solveShadowStateSync,
+} from './solver';
 
 const ALL_CUBE_MOVES = Object.keys(MOVE_SPECS) as CubeMoveNotation[];
 
@@ -83,8 +91,8 @@ function makeSeededRng(seed: number): () => number {
   };
 }
 
-test('all 16 cube moves (12 quarter-turns + 4 half-turns) have exact inverses and consistent axes', () => {
-  assert.equal(ALL_CUBE_MOVES.length, 16);
+test('all 18 cube moves (12 quarter-turns + 6 half-turns) have exact inverses and consistent axes', () => {
+  assert.equal(ALL_CUBE_MOVES.length, 18);
   for (const notation of ALL_CUBE_MOVES) {
     const spec = getMoveSpec(notation);
     const inv = getInverseMove(notation);
@@ -630,6 +638,194 @@ test('3x3x2 Domino Cuboid has 18 cubies, 3x2x3 footprint, zero cubie overlap ove
   cube.dispose();
   materials.dispose();
 });
+
+test('Optimal solver: Already-Solved check returns [] immediately for Classic 3x3, Mirror Cube, and 3x3x2 Domino', async () => {
+  const service = new CubeSolverService();
+  try {
+    for (const puzzle of ['classic', 'mirror', 'domino'] as const) {
+      const shadow = new PuzzleShadowState(puzzle);
+      assert.equal(shadow.isSolved(), true);
+      assert.deepEqual(solveShadowStateSync(shadow), []);
+
+      const res = await service.solve(shadow, []);
+      assert.deepEqual(res.moves, []);
+      assert.equal(res.source, 'already-solved');
+      assert.equal(res.verified, true);
+      assert.equal(res.cancelled, false);
+
+      // Even after cancelling moves (e.g., R R' or L2 L2) that return to solved
+      if (puzzle === 'domino') {
+        shadow.applyMoves(['U', "U'", 'L2', 'L2']);
+      } else {
+        shadow.applyMoves(['R', "R'", 'U2', 'U2']);
+      }
+      assert.equal(shadow.isSolved(), true);
+      const resAfterCancel = await service.solve(shadow, ['U', "U'"]);
+      assert.deepEqual(resAfterCancel.moves, []);
+      assert.equal(resAfterCancel.source, 'already-solved');
+    }
+  } finally {
+    service.dispose();
+  }
+});
+
+test('Optimal solver: Classic 3x3 solves 200-move scramble in <= 25 moves and restores all 27 cubies with zero drift', () => {
+  const materials = createHeadlessMaterials();
+  const cube = new RubiksCube(materials, 'classic');
+  const shadow = new PuzzleShadowState('classic');
+  const gen = new ContinuousScrambleGenerator(makeSeededRng(202601));
+
+  for (let i = 0; i < 200; i++) {
+    const move = gen.next('classic');
+    cube.applyMoveInstant(move, true);
+    shadow.applyMove(move);
+  }
+  assert.equal(cube.isSolved(), false);
+  assert.equal(shadow.isSolved(), false);
+
+  const solution = solveShadowStateSync(shadow);
+  assert.ok(
+    solution.length > 0 && solution.length <= 25,
+    `Expected Classic 3x3 optimal solution <= 25 moves after 200-move scramble, got ${solution.length}`,
+  );
+  assert.equal(shadow.verifySolution(solution), true);
+
+  for (const move of solution) {
+    cube.beginMove(move);
+    cube.setActiveMoveProgress(0.5);
+    cube.setActiveMoveProgress(1);
+    cube.commitActiveMove(false);
+    shadow.applyMove(move);
+  }
+
+  assert.equal(shadow.isSolved(), true);
+  assert.equal(cube.isSolved(), true, 'All 27 Classic 3x3 cubies must return to exact solved gridPos and orientation');
+
+  cube.dispose();
+  materials.dispose();
+});
+
+test('Optimal solver: Mirror Cube solves 200-move scramble in <= 25 moves and restores all 27 asymmetric cubies', () => {
+  const materials = createHeadlessMaterials();
+  const cube = new RubiksCube(materials, 'mirror');
+  const shadow = new PuzzleShadowState('mirror');
+  const gen = new ContinuousScrambleGenerator(makeSeededRng(202602));
+
+  for (let i = 0; i < 200; i++) {
+    const move = gen.next('mirror');
+    cube.applyMoveInstant(move, true);
+    shadow.applyMove(move);
+  }
+  assert.equal(cube.isSolved(), false);
+  assert.equal(shadow.isSolved(), false);
+
+  const solution = solveShadowStateSync(shadow);
+  assert.ok(
+    solution.length > 0 && solution.length <= 25,
+    `Expected Mirror Cube optimal solution <= 25 moves after 200-move scramble, got ${solution.length}`,
+  );
+  assert.equal(shadow.verifySolution(solution), true);
+
+  for (const move of solution) {
+    cube.beginMove(move);
+    cube.setActiveMoveProgress(1);
+    cube.commitActiveMove(false);
+    shadow.applyMove(move);
+  }
+
+  assert.equal(shadow.isSolved(), true);
+  assert.equal(cube.isSolved(), true, 'All 27 asymmetric Mirror Cube cubies must return to exact solved positions & orientations');
+
+  cube.dispose();
+  materials.dispose();
+});
+
+test('Optimal solver: 3x3x2 Domino Cuboid solves 200-move and 2,000-move scrambles in <= 25 moves under 200ms', async () => {
+  const materials = createHeadlessMaterials();
+  const cube = new RubiksCube(materials, 'domino');
+  const shadow = new PuzzleShadowState('domino');
+  const rng = makeSeededRng(202603);
+
+  // 1. 200 random legal Domino moves (covering all 10 Domino moves including U2/D2)
+  for (let i = 0; i < 200; i++) {
+    const move = DOMINO_SOLVER_MOVES[Math.floor(rng() * DOMINO_SOLVER_MOVES.length)];
+    cube.applyMoveInstant(move, true);
+    shadow.applyMove(move);
+  }
+  assert.equal(cube.isSolved(), false);
+  assert.equal(shadow.isSolved(), false);
+
+  const t0 = performance.now();
+  const solution200 = solveDominoState(shadow.getDominoState());
+  const elapsedMs = performance.now() - t0;
+
+  assert.ok(
+    solution200.length > 0 && solution200.length <= 25,
+    `Expected Domino optimal solution <= 25 moves after 200-move scramble, got ${solution200.length}`,
+  );
+  assert.ok(
+    elapsedMs < 200,
+    `Expected Domino solver to finish in < 200ms (including lazy table init), took ${elapsedMs.toFixed(1)}ms`,
+  );
+  assert.equal(shadow.verifySolution(solution200), true);
+
+  for (const move of solution200) {
+    cube.beginMove(move);
+    cube.setActiveMoveProgress(0.5);
+    cube.setActiveMoveProgress(1);
+    cube.commitActiveMove(false);
+    shadow.applyMove(move);
+  }
+
+  assert.equal(shadow.isSolved(), true);
+  assert.equal(cube.isSolved(), true, 'All 18 Domino cubies must return to exact solved positions & orientations');
+
+  // 2. 2,000-move deep scramble through async CubeSolverService (verifies virtual verification + <= 25 moves)
+  const history2k: CubeMoveNotation[] = [];
+  for (let i = 0; i < 2000; i++) {
+    const move = DOMINO_SOLVER_MOVES[Math.floor(rng() * DOMINO_SOLVER_MOVES.length)];
+    cube.applyMoveInstant(move, false);
+    shadow.applyMove(move);
+    history2k.push(move);
+  }
+
+  const service = new CubeSolverService();
+  try {
+    const t1 = performance.now();
+    const res = await service.solve(shadow, history2k);
+    const solve2kMs = performance.now() - t1;
+
+    assert.equal(res.cancelled, false);
+    assert.equal(res.verified, true);
+    assert.equal(res.source, 'optimal');
+    assert.ok(
+      res.moves.length <= 25,
+      `Expected Domino 2,000-move solution <= 25 moves, got ${res.moves.length}`,
+    );
+    assert.ok(
+      solve2kMs < 200,
+      `Expected warm Domino solve in < 200ms, took ${solve2kMs.toFixed(1)}ms`,
+    );
+
+    for (const move of res.moves) {
+      cube.applyMoveInstant(move, false);
+      shadow.applyMove(move);
+    }
+    assert.equal(shadow.isSolved(), true);
+    assert.equal(cube.isSolved(), true);
+  } finally {
+    service.dispose();
+  }
+
+  // Verify aggressive Domino simplification merges U+U -> U2 and cancels commuting R2/L2
+  assert.deepEqual(simplifyDominoMoves(['U', 'U']), ['U2']);
+  assert.deepEqual(simplifyDominoMoves(['D', 'U', 'D', 'U']), ['U2', 'D2']);
+  assert.deepEqual(simplifyDominoMoves(['R2', 'L2', 'R2']), ['L2']);
+
+  cube.dispose();
+  materials.dispose();
+});
+
 
 
 

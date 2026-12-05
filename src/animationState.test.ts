@@ -463,7 +463,7 @@ test('Auto-Solve from STANDBY auto-lifts, executes optimized solution, celebrate
       assert.equal(choreo.triggerPrimaryAction(), false);
       assert.equal(choreo.toggleScramble(), false);
       assert.equal(choreo.triggerAutoSolve(recordedHistory), false);
-      if (/^SOLVING • \d+ moves? left \([UDLRFB]'?\)$/.test(frame.snapshot.statusLabel)) {
+      if (/^SOLVING • Move \d+ \/ \d+ \([UDLRFB]['2]?\)$/.test(frame.snapshot.statusLabel)) {
         sawSolvingTelemetry = true;
       }
       if (frame.snapshot.ledMode === 'solving') {
@@ -772,7 +772,7 @@ test('3D mesh SAT collision audit: zero arm-to-arm overlap, zero cube clipping, 
 
   const choreo = new RoboticsChoreography();
   const all12: CubeMoveNotation[] = [
-    'L', "L'", 'R', "R'", 'U', "U'", 'D', "D'", 'F', "F'", 'B', "B'",
+    'L', "L'", 'L2', 'R', "R'", 'R2', 'U', "U'", 'U2', 'D', "D'", 'D2', 'F', "F'", 'F2', 'B', "B'", 'B2',
   ];
 
   // Cube body half-extent shrunk by 0.6mm from CUBE_OUTER_HALF (0.107m -> 0.1064m,
@@ -1052,8 +1052,8 @@ test('Mirror Cube 3D mesh SAT collision audit: zero arm-to-arm overlap, zero cub
   // 22-move scramble covering all 12 faces + deep asymmetric shape-shifting combinations
   const mirrorScramble: CubeMoveNotation[] = [
     'R', 'U', 'F', 'L', "D'", 'B',
-    "R'", "F'", 'U', 'L', 'D', "B'",
-    'R', 'F', "L'", "U'", 'B', 'D',
+    "R'", "F'", 'U2', 'L2', 'D2', "B'",
+    'R2', 'F2', "L'", "U'", 'B2', 'D',
     "R'", 'U', 'F', "L'",
   ];
 
@@ -1275,7 +1275,7 @@ test('3x3x2 Domino Cuboid 3D mesh SAT collision audit: zero arm overlap, zero cu
   // 16-move Domino scramble covering all 8 legal moves (U, U', D, D', L2, R2, F2, B2) twice each
   const dominoScramble: CubeMoveNotation[] = [
     'U', 'R2', "D'", 'F2', 'L2', "U'", 'B2', 'D',
-    'F2', 'U', 'L2', "D'", 'R2', 'B2', "U'", 'D',
+    'U2', 'F2', 'D2', 'L2', 'R2', 'B2', "U'", 'D',
   ];
 
   let activeTurnId = -1;

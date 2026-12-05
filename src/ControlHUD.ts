@@ -372,13 +372,15 @@ export class ControlHUD {
       snapshot.scrambleButtonMode === 'stop' ? ICON_STOP : ICON_SCRAMBLE;
 
     // Auto-Solve button state & styling
-    const solveMode = snapshot.isSolving
-      ? 'solving'
-      : snapshot.isSolvedBadge
-        ? 'solved'
-        : snapshot.isScrambled && !snapshot.isBusy
-          ? 'ready'
-          : 'idle';
+    const solveMode =
+      snapshot.isSolving || snapshot.isComputingSolve
+        ? 'solving'
+        : snapshot.isSolvedBadge
+          ? 'solved'
+          : (snapshot.isScrambled && !snapshot.isBusy) ||
+              (snapshot.isScrambling && !snapshot.isStoppingScramble)
+            ? 'ready'
+            : 'idle';
     this.solveBtn.disabled = snapshot.solveButtonDisabled;
     this.solveBtn.setAttribute('data-mode', solveMode);
     this.solveText.textContent = snapshot.solveButtonLabel;
@@ -405,6 +407,7 @@ export class ControlHUD {
     document.body.dataset.scrambled = String(snapshot.isScrambled);
     document.body.dataset.stopping = String(snapshot.isStoppingScramble);
     document.body.dataset.solving = String(snapshot.isSolving);
+    document.body.dataset.computingSolve = String(snapshot.isComputingSolve);
     document.body.dataset.moveHistoryCount = String(snapshot.moveHistoryCount);
     document.body.dataset.speed = String(snapshot.speedMultiplier);
     document.body.dataset.cubeSolved = String(this.callbacks.isCubeSolved());
