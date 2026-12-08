@@ -10,12 +10,14 @@ import {
   generateScrambleSequence,
   getInverseMove,
   getMoveSpec,
+  getTargetLayersForMove,
   optimizeMoveSequence,
   snapQuaternionToExact90,
   type CubeFace,
   type CubeMoveNotation,
 } from './cubeMoves';
 import type {LabMaterialLibrary} from './materials';
+import {resolveManualDragMove} from './ManualTwistController';
 import {
   MIRROR_CORE_SLICE_UNIT,
   MIRROR_LAYER_UNITS,
@@ -74,6 +76,28 @@ function createHeadlessMaterials(): LabMaterialLibrary {
       blue: phys,
       green: phys,
     },
+    revengeCubeCore: std,
+    revengeInternalCore: phys,
+    revengeCubeTiles: {
+      white: phys,
+      yellow: phys,
+      red: phys,
+      orange: phys,
+      blue: phys,
+      green: phys,
+    },
+    voidCubeBody: phys,
+    voidInnerTrack: phys,
+    voidStripCyan: std,
+    voidStripAmber: std,
+    voidCubeTiles: {
+      white: phys,
+      yellow: phys,
+      red: phys,
+      orange: phys,
+      blue: phys,
+      green: phys,
+    },
     contactShadow: basic,
     dispose: () => {
       std.dispose();
@@ -91,8 +115,8 @@ function makeSeededRng(seed: number): () => number {
   };
 }
 
-test('all 18 cube moves (12 quarter-turns + 6 half-turns) have exact inverses and consistent axes', () => {
-  assert.equal(ALL_CUBE_MOVES.length, 18);
+test('all 54 WCA cube moves (18 outer + 18 wide + 18 inner) have exact inverses and consistent axes', () => {
+  assert.equal(ALL_CUBE_MOVES.length, 54);
   for (const notation of ALL_CUBE_MOVES) {
     const spec = getMoveSpec(notation);
     const inv = getInverseMove(notation);
@@ -101,6 +125,7 @@ test('all 18 cube moves (12 quarter-turns + 6 half-turns) have exact inverses an
     assert.equal(spec.face, invSpec.face);
     assert.equal(spec.axis, invSpec.axis);
     assert.equal(spec.layer, invSpec.layer);
+    assert.equal(spec.depth, invSpec.depth);
     if (spec.isHalfTurn) {
       assert.equal(inv, notation);
       assert.equal(spec.quarterTurns, 2);
@@ -825,6 +850,438 @@ test('Optimal solver: 3x3x2 Domino Cuboid solves 200-move and 2,000-move scrambl
   cube.dispose();
   materials.dispose();
 });
+
+test('4x4x4 Rubik\'s Revenge: 56 exterior cubies, internal spherical core, exact Classic 3x3 scale match, and 500-move zero-drift stress test', () => {
+  const materials = createHeadlessMaterials();
+  const classicCube = new RubiksCube(materials, 'classic');
+  const revengeCube = new RubiksCube(materials, 'revenge');
+
+  assert.equal(revengeCube.getPuzzleType(), 'revenge');
+  assert.equal(revengeCube.cubies.length, 56, '4x4x4 must contain exactly 56 exterior cubies');
+  assert.equal(revengeCube.isSolved(), true);
+
+  // Verify internal spherical core mesh exists inside 4x4x4
+  const internalCore = revengeCube.getObjectByName('RevengeInternalCore');
+  assert.ok(internalCore, 'Expected RevengeInternalCore spherical mechanism inside 4x4x4');
+
+  // Verify exact outer bounding match with Classic 3x3 (within 0.5mm)
+  const classicBounds = classicCube.getBoundsSnapshot();
+  const revengeBounds = revengeCube.getBoundsSnapshot();
+  assert.equal(revengeBounds.puzzleType, 'revenge');
+  assert.ok(Math.abs(revengeBounds.maxX - classicBounds.maxX) < 0.0005);
+  assert.ok(Math.abs(revengeBounds.minX - classicBounds.minX) < 0.0005);
+  assert.ok(Math.abs(revengeBounds.maxY - classicBounds.maxY) < 0.0005);
+  assert.ok(Math.abs(revengeBounds.minY - classicBounds.minY) < 0.0005);
+  assert.ok(Math.abs(revengeBounds.maxZ - classicBounds.maxZ) < 0.0005);
+  assert.ok(Math.abs(revengeBounds.minZ - classicBounds.minZ) < 0.0005);
+
+  // Verify exact layer cubie counts: 16 outer, 28 wide, 12 inner
+  assert.equal(
+    revengeCube.getLayerCubies('y', getTargetLayersForMove(getMoveSpec('U'), 'revenge')).length,
+    16,
+  );
+  assert.equal(
+    revengeCube.getLayerCubies('y', getTargetLayersForMove(getMoveSpec('Uw'), 'revenge')).length,
+    28,
+  );
+  assert.equal(
+    revengeCube.getLayerCubies('y', getTargetLayersForMove(getMoveSpec('u'), 'revenge')).length,
+    12,
+  );
+  assert.equal(
+    revengeCube.getLayerCubies('x', getTargetLayersForMove(getMoveSpec('Rw2'), 'revenge')).length,
+    28,
+  );
+  assert.equal(
+    revengeCube.getLayerCubies('z', getTargetLayersForMove(getMoveSpec("f'"), 'revenge')).length,
+    12,
+  );
+
+  // Verify default scramble generator produces 32-40 moves with no consecutive same-axis moves
+  for (let seed = 1; seed <= 10; seed++) {
+    const seq = generateScrambleSequence(makeSeededRng(seed * 97), undefined, 'revenge');
+    assert.ok(
+      seq.length >= 32 && seq.length <= 40,
+      `Expected 32-40 4x4x4 scramble moves, got ${seq.length}`,
+    );
+    const depthsSeen = new Set(seq.map((m) => getMoveSpec(m).depth));
+    assert.equal(depthsSeen.size, 3, '4x4x4 scramble must mix outer, wide, and inner turns');
+    for (let i = 1; i < seq.length; i++) {
+      assert.notEqual(
+        getMoveSpec(seq[i]).axis,
+        getMoveSpec(seq[i - 1]).axis,
+        `Consecutive same-axis moves in 4x4x4 scramble: ${seq[i - 1]} -> ${seq[i]}`,
+      );
+    }
+  }
+
+  // 500-move stress test across all 54 WCA moves (outer, wide, inner; CW, CCW, 2)
+  const gen = new ContinuousScrambleGenerator(makeSeededRng(444500));
+  const validCoords = new Set([-1.5, -0.5, 0.5, 1.5]);
+  const mat = new THREE.Matrix4();
+
+  for (let i = 0; i < 500; i++) {
+    const move = gen.next('revenge');
+    revengeCube.beginMove(move);
+    revengeCube.setActiveMoveProgress(0.5);
+    revengeCube.setActiveMoveProgress(1);
+    revengeCube.commitActiveMove(true);
+
+    // Every 50 moves (and final move), assert exact half-integer grid & orthogonal matrices
+    if ((i + 1) % 50 === 0) {
+      const occupied = new Set<string>();
+      for (const u of revengeCube.cubies) {
+        assert.equal(u.group.parent, revengeCube);
+        assert.ok(validCoords.has(u.coord.x), `Invalid 4x4x4 x coord ${u.coord.x}`);
+        assert.ok(validCoords.has(u.coord.y), `Invalid 4x4x4 y coord ${u.coord.y}`);
+        assert.ok(validCoords.has(u.coord.z), `Invalid 4x4x4 z coord ${u.coord.z}`);
+        assert.ok(
+          !(Math.abs(u.coord.x) === 0.5 && Math.abs(u.coord.y) === 0.5 && Math.abs(u.coord.z) === 0.5),
+          'Exterior 4x4x4 cubie entered hidden interior 2x2x2 slot',
+        );
+        occupied.add(`${u.coord.x},${u.coord.y},${u.coord.z}`);
+
+        const pitch = revengeCube.totalSize / 4;
+        assert.ok(Math.abs(u.group.position.x - u.coord.x * pitch) < 1e-12);
+        assert.ok(Math.abs(u.group.position.y - u.coord.y * pitch) < 1e-12);
+        assert.ok(Math.abs(u.group.position.z - u.coord.z * pitch) < 1e-12);
+
+        mat.makeRotationFromQuaternion(u.group.quaternion);
+        const e = mat.elements;
+        for (const val of [e[0], e[1], e[2], e[4], e[5], e[6], e[8], e[9], e[10]]) {
+          assert.ok(Math.abs(val - Math.round(val)) < 1e-6);
+        }
+      }
+      assert.equal(occupied.size, 56, `Expected 56 unique exterior slots at move ${i + 1}`);
+    }
+  }
+
+  // Final pairwise zero cubie-to-cubie overlap check on all 56 cubies
+  const boxes = revengeCube.cubies.map((u) => {
+    const a = u.localMin.clone().applyQuaternion(u.group.quaternion).add(u.group.position);
+    const b = u.localMax.clone().applyQuaternion(u.group.quaternion).add(u.group.position);
+    return {
+      name: u.group.name,
+      minX: Math.min(a.x, b.x),
+      maxX: Math.max(a.x, b.x),
+      minY: Math.min(a.y, b.y),
+      maxY: Math.max(a.y, b.y),
+      minZ: Math.min(a.z, b.z),
+      maxZ: Math.max(a.z, b.z),
+    };
+  });
+  for (let i = 0; i < boxes.length; i++) {
+    for (let j = i + 1; j < boxes.length; j++) {
+      const A = boxes[i];
+      const B = boxes[j];
+      const ox = Math.min(A.maxX, B.maxX) - Math.max(A.minX, B.minX);
+      const oy = Math.min(A.maxY, B.maxY) - Math.max(A.minY, B.minY);
+      const oz = Math.min(A.maxZ, B.maxZ) - Math.max(A.minZ, B.minZ);
+      assert.ok(
+        ox <= 1e-4 || oy <= 1e-4 || oz <= 1e-4,
+        `4x4x4 cubie overlap after 500 moves: ${A.name} vs ${B.name}`,
+      );
+    }
+  }
+
+  classicCube.dispose();
+  revengeCube.dispose();
+  materials.dispose();
+});
+
+test('4x4x4 Rubik\'s Revenge Auto-Solver solves 40-move scrambles and back-to-back cycles with exact 56-cubie verification + clean 4-way disposal', async () => {
+  const materials = createHeadlessMaterials();
+  const cube = new RubiksCube(materials, 'revenge');
+  const shadow = new PuzzleShadowState('revenge');
+  const service = new CubeSolverService();
+
+  try {
+    // 1. Already-solved fast path
+    const solvedRes = await service.solve(shadow, []);
+    assert.deepEqual(solvedRes.moves, []);
+    assert.equal(solvedRes.source, 'already-solved');
+
+    // 2. Two consecutive 40-move scramble + Auto-Solve cycles
+    for (let cycle = 1; cycle <= 2; cycle++) {
+      const scramble = generateScrambleSequence(makeSeededRng(4000 + cycle), undefined, 'revenge');
+      // Append redundant same-axis outer/wide/inner moves to exercise 4-slice group optimizer
+      const extra: CubeMoveNotation[] = ['Uw', "Uw'", 'r', 'r', 'r', 'r', 'R', 'R', 'R'];
+      const fullScramble = [...scramble, ...extra];
+
+      for (const move of fullScramble) {
+        cube.applyMoveInstant(move, true);
+        shadow.applyMove(move);
+      }
+      assert.equal(cube.isSolved(), false);
+      assert.equal(shadow.isSolved(), false);
+
+      const res = await service.solve(shadow, cube.getMoveHistory());
+      assert.equal(res.cancelled, false);
+      assert.equal(res.verified, true);
+      assert.ok(
+        res.moves.length > 0 && res.moves.length < fullScramble.length,
+        `Cycle ${cycle}: expected optimized 4x4x4 solution < ${fullScramble.length}, got ${res.moves.length}`,
+      );
+
+      for (const move of res.moves) {
+        cube.beginMove(move);
+        cube.setActiveMoveProgress(0.5);
+        cube.setActiveMoveProgress(1);
+        cube.commitActiveMove(false);
+        shadow.applyMove(move);
+      }
+      cube.clearMoveHistory();
+      assert.equal(shadow.isSolved(), true, `Cycle ${cycle}: shadow must be solved`);
+      assert.equal(cube.isSolved(), true, `Cycle ${cycle}: 56-cubie 4x4x4 must be 100% solved`);
+    }
+
+    // 3. Repeated 4-way puzzle switching verifies clean GPU disposal & zero orphaned core meshes
+    for (let round = 0; round < 3; round++) {
+      cube.setPuzzleType('classic');
+      assert.equal(cube.cubies.length, 27);
+      assert.equal(cube.getObjectByName('RevengeInternalCore'), undefined);
+
+      cube.setPuzzleType('mirror');
+      assert.equal(cube.cubies.length, 27);
+      assert.equal(cube.getObjectByName('RevengeInternalCore'), undefined);
+
+      cube.setPuzzleType('domino');
+      assert.equal(cube.cubies.length, 18);
+      assert.equal(cube.getObjectByName('RevengeInternalCore'), undefined);
+
+      cube.setPuzzleType('revenge');
+      assert.equal(cube.cubies.length, 56);
+      assert.ok(cube.getObjectByName('RevengeInternalCore'));
+    }
+  } finally {
+    service.dispose();
+    cube.dispose();
+    materials.dispose();
+  }
+});
+
+test('3x3x3 CNC Hollow Void Cube has strictly 20 exterior cubies, exact Classic 3x3 outer bounds, optimal Auto-Solve cycles, and clean 5-way disposal', async () => {
+  const materials = createHeadlessMaterials();
+  const classicCube = new RubiksCube(materials, 'classic');
+  const voidCube = new RubiksCube(materials, 'void');
+  const shadow = new PuzzleShadowState('void');
+  const service = new CubeSolverService();
+
+  try {
+    // 1. Strictly 20 exterior edge/corner cubies — zero core and zero face-centers
+    assert.equal(voidCube.cubies.length, 20, 'Void Cube must have exactly 20 cubies');
+    const seen = new Set<string>();
+    let edgeCount = 0;
+    let cornerCount = 0;
+    for (const unit of voidCube.cubies) {
+      const {x, y, z} = unit.coord;
+      const manhattan = Math.abs(x) + Math.abs(y) + Math.abs(z);
+      assert.ok(
+        manhattan >= 2,
+        `Void Cube must omit core (0) and face centers (1), found (${x},${y},${z})`,
+      );
+      if (manhattan === 2) edgeCount += 1;
+      if (manhattan === 3) cornerCount += 1;
+      seen.add(`${x},${y},${z}`);
+    }
+    assert.equal(seen.size, 20);
+    assert.equal(edgeCount, 12, 'Void Cube must have 12 edge cubies');
+    assert.equal(cornerCount, 8, 'Void Cube must have 8 corner cubies');
+    assert.equal(seen.has('0,0,0'), false);
+    assert.equal(seen.has('1,0,0'), false);
+    assert.equal(seen.has('0,1,0'), false);
+    assert.equal(seen.has('0,0,1'), false);
+
+    // 2. Exact Classic 3x3 outer bounding box match
+    const cBounds = classicCube.getBoundsSnapshot();
+    const vBounds = voidCube.getBoundsSnapshot();
+    assert.ok(Math.abs(cBounds.maxX - vBounds.maxX) < 1e-5);
+    assert.ok(Math.abs(cBounds.minX - vBounds.minX) < 1e-5);
+    assert.ok(Math.abs(cBounds.maxY - vBounds.maxY) < 1e-5);
+    assert.ok(Math.abs(cBounds.minY - vBounds.minY) < 1e-5);
+    assert.ok(Math.abs(cBounds.maxZ - vBounds.maxZ) < 1e-5);
+    assert.ok(Math.abs(cBounds.minZ - vBounds.minZ) < 1e-5);
+
+    // 3. Every cubie mesh is raycast-tagged with cubieUnit
+    const targets = voidCube.getRaycastTargets();
+    assert.ok(targets.length >= 20, 'Expected raycast targets for all 20 Void cubies');
+    for (const t of targets) {
+      assert.ok(t.userData.cubieUnit, 'Every raycast target must expose cubieUnit');
+    }
+
+    // 4. Two consecutive scramble + Kociemba optimal Auto-Solve cycles (<= 25 moves, 0.000mm drift)
+    for (let cycle = 1; cycle <= 2; cycle++) {
+      const scramble = generateScrambleSequence(makeSeededRng(7000 + cycle), 36, 'void');
+      for (const move of scramble) {
+        voidCube.applyMoveInstant(move, true);
+        shadow.applyMove(move);
+      }
+      assert.equal(voidCube.isSolved(), false);
+      assert.equal(shadow.isSolved(), false);
+
+      const res = await service.solve(shadow, voidCube.getMoveHistory());
+      assert.equal(res.cancelled, false);
+      assert.equal(res.verified, true);
+      assert.ok(
+        res.moves.length > 0 && res.moves.length <= 25,
+        `Void Cube cycle ${cycle} expected optimal solution <= 25 moves, got ${res.moves.length}`,
+      );
+
+      for (const move of res.moves) {
+        voidCube.beginMove(move);
+        voidCube.setActiveMoveProgress(0.5);
+        voidCube.setActiveMoveProgress(1);
+        voidCube.commitActiveMove(false);
+        shadow.applyMove(move);
+      }
+      voidCube.clearMoveHistory();
+      assert.equal(shadow.isSolved(), true);
+      assert.equal(voidCube.isSolved(), true, `Void Cube cycle ${cycle} must return 100% solved`);
+    }
+
+    // 5. Full 5-way puzzle switcher disposal verification
+    for (let round = 0; round < 2; round++) {
+      voidCube.setPuzzleType('classic');
+      assert.equal(voidCube.cubies.length, 27);
+      voidCube.setPuzzleType('mirror');
+      assert.equal(voidCube.cubies.length, 27);
+      voidCube.setPuzzleType('domino');
+      assert.equal(voidCube.cubies.length, 18);
+      voidCube.setPuzzleType('revenge');
+      assert.equal(voidCube.cubies.length, 56);
+      voidCube.setPuzzleType('void');
+      assert.equal(voidCube.cubies.length, 20);
+    }
+  } finally {
+    service.dispose();
+    classicCube.dispose();
+    voidCube.dispose();
+    materials.dispose();
+  }
+});
+
+test('resolveManualDragMove maps 3D face normal + tangent drag to exact WCA notation across all 5 puzzles', () => {
+  // Classic 3x3 / Mirror / Void: front face (+Z), top-right corner (1,1,1)
+  // Dragging -X on +Z face => ω = (0,0,1) × (-1,0,0) = (0,-1,0) => CW around U => 'U'
+  for (const puzzleType of ['classic', 'mirror', 'void'] as const) {
+    assert.equal(
+      resolveManualDragMove({
+        puzzleType,
+        cubieCoord: {x: 1, y: 1, z: 1},
+        faceNormalLocal: {x: 0, y: 0, z: 1},
+        dragDirLocal: {x: -1, y: 0, z: 0},
+      }),
+      'U',
+    );
+    // Dragging +X on +Z face => ω = (0,1,0) => CCW around U => "U'"
+    assert.equal(
+      resolveManualDragMove({
+        puzzleType,
+        cubieCoord: {x: 1, y: 1, z: 1},
+        faceNormalLocal: {x: 0, y: 0, z: 1},
+        dragDirLocal: {x: 1, y: 0, z: 0},
+      }),
+      "U'",
+    );
+    // Dragging +Y on +Z face at x=1 => ω = (0,0,1) × (0,1,0) = (-1,0,0) => CW around R => 'R'
+    assert.equal(
+      resolveManualDragMove({
+        puzzleType,
+        cubieCoord: {x: 1, y: 1, z: 1},
+        faceNormalLocal: {x: 0, y: 0, z: 1},
+        dragDirLocal: {x: 0, y: 1, z: 0},
+      }),
+      'R',
+    );
+    // Middle slice on 3x3 returns null (outer faces only)
+    assert.equal(
+      resolveManualDragMove({
+        puzzleType,
+        cubieCoord: {x: 0, y: 1, z: 1},
+        faceNormalLocal: {x: 0, y: 0, z: 1},
+        dragDirLocal: {x: 0, y: 1, z: 0},
+      }),
+      null,
+    );
+  }
+
+  // 3x3x2 Domino Cuboid: U/D are 90°, side faces L/R/F/B are 180° (R2/L2/F2/B2)
+  assert.equal(
+    resolveManualDragMove({
+      puzzleType: 'domino',
+      cubieCoord: {x: 1, y: 0.5, z: 1},
+      faceNormalLocal: {x: 0, y: 0, z: 1},
+      dragDirLocal: {x: -1, y: 0, z: 0},
+    }),
+    'U',
+  );
+  assert.equal(
+    resolveManualDragMove({
+      puzzleType: 'domino',
+      cubieCoord: {x: 1, y: -0.5, z: 1},
+      faceNormalLocal: {x: 0, y: 0, z: 1},
+      dragDirLocal: {x: -1, y: 0, z: 0},
+    }),
+    "D'",
+  );
+  assert.equal(
+    resolveManualDragMove({
+      puzzleType: 'domino',
+      cubieCoord: {x: 1, y: 0.5, z: 1},
+      faceNormalLocal: {x: 0, y: 0, z: 1},
+      dragDirLocal: {x: 0, y: 1, z: 0},
+    }),
+    'R2',
+  );
+  assert.equal(
+    resolveManualDragMove({
+      puzzleType: 'domino',
+      cubieCoord: {x: -1, y: 0.5, z: 1},
+      faceNormalLocal: {x: 0, y: 0, z: 1},
+      dragDirLocal: {x: 0, y: -1, z: 0},
+    }),
+    'L2',
+  );
+
+  // 4x4x4 Rubik's Revenge: supports both outer (±1.5) and inner (±0.5) slices
+  assert.equal(
+    resolveManualDragMove({
+      puzzleType: 'revenge',
+      cubieCoord: {x: 1.5, y: 1.5, z: 1.5},
+      faceNormalLocal: {x: 0, y: 0, z: 1},
+      dragDirLocal: {x: 0, y: 1, z: 0},
+    }),
+    'R',
+  );
+  assert.equal(
+    resolveManualDragMove({
+      puzzleType: 'revenge',
+      cubieCoord: {x: 0.5, y: 1.5, z: 1.5},
+      faceNormalLocal: {x: 0, y: 0, z: 1},
+      dragDirLocal: {x: 0, y: 1, z: 0},
+    }),
+    'r',
+  );
+  assert.equal(
+    resolveManualDragMove({
+      puzzleType: 'revenge',
+      cubieCoord: {x: -0.5, y: 1.5, z: 1.5},
+      faceNormalLocal: {x: 0, y: 0, z: 1},
+      dragDirLocal: {x: 0, y: 1, z: 0},
+    }),
+    "l'",
+  );
+  assert.equal(
+    resolveManualDragMove({
+      puzzleType: 'revenge',
+      cubieCoord: {x: 0.5, y: 0.5, z: 1.5},
+      faceNormalLocal: {x: 0, y: 0, z: 1},
+      dragDirLocal: {x: -1, y: 0, z: 0},
+    }),
+    'u',
+  );
+});
+
 
 
 

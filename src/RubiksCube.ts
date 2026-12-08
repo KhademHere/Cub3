@@ -3,6 +3,7 @@ import {RoundedBoxGeometry} from 'three/addons/geometries/RoundedBoxGeometry.js'
 
 import {
   getMoveSpec,
+  getTargetLayersForMove,
   snapQuaternionToExact90,
   type CubeMoveNotation,
   type CubeMoveSpec,
@@ -156,6 +157,7 @@ export class RubiksCube extends THREE.Group {
   private readonly materials: LabMaterialLibrary;
   private puzzleType: PuzzleType;
   private ownedGeometries: THREE.BufferGeometry[] = [];
+  private internalCoreGroup: THREE.Group | null = null;
   private activeLayerCubies: CubieUnit[] = [];
   private activeMoveSpec: CubeMoveSpec | null = null;
 
@@ -203,6 +205,11 @@ export class RubiksCube extends THREE.Group {
     this.pivotGroup.position.set(0, 0, 0);
     this.pivotGroup.clear();
 
+    if (this.internalCoreGroup) {
+      this.internalCoreGroup.removeFromParent();
+      this.internalCoreGroup = null;
+    }
+
     for (const unit of this.cubies) {
       unit.group.removeFromParent();
     }
@@ -228,10 +235,29 @@ export class RubiksCube extends THREE.Group {
       this.buildClassicCubies();
     } else if (type === 'mirror') {
       this.buildMirrorCubies();
-    } else {
+    } else if (type === 'domino') {
       this.buildDominoCubies();
+    } else if (type === 'revenge') {
+      this.buildRevengeCubies();
+    } else {
+      this.buildVoidCubies();
     }
+    this.tagCubiesForRaycast();
     this.updateMatrixWorld(true);
+  }
+
+  private tagCubiesForRaycast(): void {
+    for (const unit of this.cubies) {
+      unit.group.userData.cubieUnit = unit;
+      unit.group.traverse((child) => {
+        child.userData.cubieUnit = unit;
+      });
+    }
+  }
+
+  /** Returns all cubie root groups for direct pointer raycasting in Manual Mode. */
+  getRaycastTargets(): THREE.Object3D[] {
+    return this.cubies.map((unit) => unit.group);
   }
 
   private buildClassicCubies(): void {
@@ -622,6 +648,425 @@ export class RubiksCube extends THREE.Group {
     }
   }
 
+  /**
+   * Builds the 4x4x4 Rubik's Revenge (Precision Carbon-Magnetic Speedcube):
+   * - Exact outer bounding match to Classic 3x3 (`cubiePitch = totalSize / 4 = 0.0525m`,
+   *   outer half-extent ~0.1063m <= CUBE_OUTER_HALF = 0.107m).
+   * - Exactly 56 visible exterior cubies on half-integer lattice `{-1.5, -0.5, +0.5, +1.5}`
+   *   (the 8 hidden interior slots are omitted).
+   * - Dark anodized metallic spherical core (`radius = 0.38 * totalSize`) with machined
+   *   equatorial rings visible through micro-gaps during mid-turn rotations.
+   */
+  private buildRevengeCubies(): void {
+    const pitch = this.totalSize / 4;
+    const cubieSize = pitch * 0.962;
+    const tileSize = cubieSize * 0.8;
+    const tileThickness = 0.0018;
+    const tileOffset = cubieSize / 2 + tileThickness * 0.35;
+    const tileHalfDepth = tileThickness * 0.5 + tileThickness * 0.42;
+    const tileProtrusion = tileOffset + tileHalfDepth - cubieSize / 2;
+
+    // Compact dark anodized metallic internal spherical core
+    const coreRadius = 0.38 * this.totalSize;
+    const coreGroup = new THREE.Group();
+    coreGroup.name = 'RevengeInternalCore';
+
+    const coreSphereGeo = this.trackGeometry(
+      new THREE.SphereGeometry(coreRadius, 28, 20),
+    );
+    const coreSphere = new THREE.Mesh(
+      coreSphereGeo,
+      this.materials.revengeInternalCore,
+    );
+    coreSphere.castShadow = false;
+    coreSphere.receiveShadow = true;
+    coreGroup.add(coreSphere);
+
+    // Subtle machined orthogonal axis rings peeking through micro-gaps mid-twist
+    const coreRingGeo = this.trackGeometry(
+      new THREE.TorusGeometry(coreRadius * 0.985, 0.0018, 10, 40),
+    );
+    const ringXY = new THREE.Mesh(coreRingGeo, this.materials.machinedSteel);
+    const ringYZ = new THREE.Mesh(coreRingGeo, this.materials.machinedSteel);
+    ringYZ.rotation.y = Math.PI / 2;
+    const ringXZ = new THREE.Mesh(coreRingGeo, this.materials.machinedSteel);
+    ringXZ.rotation.x = Math.PI / 2;
+    coreGroup.add(ringXY, ringYZ, ringXZ);
+
+    this.internalCoreGroup = coreGroup;
+    this.add(coreGroup);
+
+    const bodyGeo = this.trackGeometry(
+      new RoundedBoxGeometry(
+        cubieSize,
+        cubieSize,
+        cubieSize,
+        3,
+        cubieSize * 0.12,
+      ),
+    );
+    const tileGeo = this.trackGeometry(
+      createRoundedRectTileGeometry(
+        tileSize,
+        tileSize,
+        tileSize * 0.16,
+        tileThickness,
+      ),
+    );
+
+    const layers: readonly FaceLayer[] = [-1.5, -0.5, 0.5, 1.5];
+    for (const x of layers) {
+      for (const y of layers) {
+        for (const z of layers) {
+          // Skip the 8 hidden interior slots so only the 56 exterior cubies are generated
+          if (
+            Math.abs(x) === 0.5 &&
+            Math.abs(y) === 0.5 &&
+            Math.abs(z) === 0.5
+          ) {
+            continue;
+          }
+
+          const cubieGroup = new THREE.Group();
+          cubieGroup.name = `RevengeCubie_${x}_${y}_${z}`;
+          const solvedPos = new THREE.Vector3(x * pitch, y * pitch, z * pitch);
+          cubieGroup.position.copy(solvedPos);
+
+          const body = new THREE.Mesh(bodyGeo, this.materials.revengeCubeCore);
+          body.castShadow = true;
+          body.receiveShadow = true;
+          cubieGroup.add(body);
+
+          // WCA competition speedcube color scheme:
+          // +Y White, -Y Yellow, +X Red, -X Orange, +Z Green, -Z Blue
+          if (y === 1.5) {
+            this.addTile(
+              cubieGroup,
+              tileGeo,
+              this.materials.revengeCubeTiles.white,
+              new THREE.Vector3(0, tileOffset, 0),
+              new THREE.Euler(-Math.PI / 2, 0, 0),
+            );
+          }
+          if (y === -1.5) {
+            this.addTile(
+              cubieGroup,
+              tileGeo,
+              this.materials.revengeCubeTiles.yellow,
+              new THREE.Vector3(0, -tileOffset, 0),
+              new THREE.Euler(Math.PI / 2, 0, 0),
+            );
+          }
+          if (x === 1.5) {
+            this.addTile(
+              cubieGroup,
+              tileGeo,
+              this.materials.revengeCubeTiles.red,
+              new THREE.Vector3(tileOffset, 0, 0),
+              new THREE.Euler(0, Math.PI / 2, 0),
+            );
+          }
+          if (x === -1.5) {
+            this.addTile(
+              cubieGroup,
+              tileGeo,
+              this.materials.revengeCubeTiles.orange,
+              new THREE.Vector3(-tileOffset, 0, 0),
+              new THREE.Euler(0, -Math.PI / 2, 0),
+            );
+          }
+          if (z === 1.5) {
+            this.addTile(
+              cubieGroup,
+              tileGeo,
+              this.materials.revengeCubeTiles.green,
+              new THREE.Vector3(0, 0, tileOffset),
+              new THREE.Euler(0, 0, 0),
+            );
+          }
+          if (z === -1.5) {
+            this.addTile(
+              cubieGroup,
+              tileGeo,
+              this.materials.revengeCubeTiles.blue,
+              new THREE.Vector3(0, 0, -tileOffset),
+              new THREE.Euler(0, Math.PI, 0),
+            );
+          }
+
+          const half = cubieSize / 2;
+          const localMin = new THREE.Vector3(
+            -half - (x === -1.5 ? tileProtrusion : 0),
+            -half - (y === -1.5 ? tileProtrusion : 0),
+            -half - (z === -1.5 ? tileProtrusion : 0),
+          );
+          const localMax = new THREE.Vector3(
+            half + (x === 1.5 ? tileProtrusion : 0),
+            half + (y === 1.5 ? tileProtrusion : 0),
+            half + (z === 1.5 ? tileProtrusion : 0),
+          );
+
+          this.add(cubieGroup);
+          this.cubies.push({
+            group: cubieGroup,
+            coord: {x, y, z},
+            solvedCoord: {x, y, z},
+            solvedPos,
+            localMin,
+            localMax,
+          });
+        }
+      }
+    }
+  }
+
+  /**
+   * Builds the 5th puzzle variant: 3x3x3 CNC Hollow Void Cube.
+   * - Strictly 20 exterior edge and corner cubies (`|x| + |y| + |z| >= 2`),
+   *   omitting `(0, 0, 0)` and all 6 face centers so 3 intersecting see-through
+   *   orthogonal tunnels pierce straight through the X, Y, and Z axes.
+   * - Brushed dark-titanium metallic cubie housings + glossy WCA outer stickers.
+   * - On the 2 inward tunnel-facing walls of all 12 edge cubies: recessed curved
+   *   CNC metallic track trims with subtle emissive cyan/amber optical alignment strips
+   *   that visibly form circular track rings inside the hollow bores and separate/realign on twists.
+   */
+  private buildVoidCubies(): void {
+    const cubieSize = this.cubieSpacing * 0.962;
+    const half = cubieSize / 2;
+    const tileSize = cubieSize * 0.8;
+    const tileThickness = 0.0022;
+    const tileOffset = half + tileThickness * 0.35;
+    const tileHalfDepth = tileThickness * 0.5 + tileThickness * 0.42;
+    const tileProtrusion = tileOffset + tileHalfDepth - half;
+
+    const bodyGeo = this.trackGeometry(
+      new RoundedBoxGeometry(
+        cubieSize,
+        cubieSize,
+        cubieSize,
+        3,
+        cubieSize * 0.13,
+      ),
+    );
+    const tileGeo = this.trackGeometry(
+      createRoundedRectTileGeometry(
+        tileSize,
+        tileSize,
+        tileSize * 0.16,
+        tileThickness,
+      ),
+    );
+
+    // Curved CNC metallic tunnel track segment (recessed cleanly flush on each edge's inward bore wall)
+    const trackArcShape = new THREE.Shape();
+    const tw = cubieSize * 0.44;
+    const th = cubieSize * 0.4;
+    const archDepth = cubieSize * 0.08;
+    trackArcShape.moveTo(-tw, -th);
+    trackArcShape.lineTo(tw, -th);
+    trackArcShape.lineTo(tw, th * 0.38);
+    trackArcShape.quadraticCurveTo(0, th + archDepth, -tw, th * 0.38);
+    trackArcShape.closePath();
+
+    const innerCut = new THREE.Path();
+    const iw = tw * 0.68;
+    const ih = th * 0.58;
+    innerCut.moveTo(-iw, -ih);
+    innerCut.lineTo(iw, -ih);
+    innerCut.lineTo(iw, ih * 0.28);
+    innerCut.quadraticCurveTo(0, ih + archDepth * 0.5, -iw, ih * 0.28);
+    innerCut.closePath();
+    trackArcShape.holes.push(innerCut);
+
+    const trackDepth = 0.0018;
+    const trackGeo = this.trackGeometry(
+      new THREE.ExtrudeGeometry(trackArcShape, {
+        depth: trackDepth,
+        bevelEnabled: true,
+        bevelThickness: 0.0005,
+        bevelSize: 0.0005,
+        bevelSegments: 2,
+        curveSegments: 10,
+      }),
+    );
+    trackGeo.center();
+
+    // Recessed glowing optical alignment strip nested along the curved track crest
+    const stripGeo = this.trackGeometry(
+      new THREE.BoxGeometry(cubieSize * 0.62, 0.0042, 0.0014),
+    );
+
+    // Subtle metallic guide rails framing the bore opening
+    const sideRailGeo = this.trackGeometry(
+      new THREE.BoxGeometry(0.0036, cubieSize * 0.72, 0.0018),
+    );
+
+    const mountTunnelTrim = (
+      parent: THREE.Group,
+      inwardNormal: THREE.Vector3,
+      stripMat: THREE.Material,
+    ) => {
+      const trimGroup = new THREE.Group();
+      // Keep strictly flush within `half` (+0.0002m micro-relief inside the open bore, never exceeding outer cube bounds)
+      const insetOffset = half - 0.0004;
+      trimGroup.position.copy(inwardNormal).multiplyScalar(insetOffset);
+      const q = new THREE.Quaternion().setFromUnitVectors(
+        new THREE.Vector3(0, 0, 1),
+        inwardNormal,
+      );
+      trimGroup.quaternion.copy(q);
+
+      const trackMesh = new THREE.Mesh(trackGeo, this.materials.voidInnerTrack);
+      trackMesh.castShadow = false;
+      trackMesh.receiveShadow = true;
+      trimGroup.add(trackMesh);
+
+      const stripMesh = new THREE.Mesh(stripGeo, stripMat);
+      stripMesh.position.set(0, 0, 0.0008);
+      stripMesh.castShadow = false;
+      stripMesh.receiveShadow = false;
+      trimGroup.add(stripMesh);
+
+      const railL = new THREE.Mesh(sideRailGeo, this.materials.voidInnerTrack);
+      railL.position.set(-cubieSize * 0.39, 0, 0.0004);
+      const railR = new THREE.Mesh(sideRailGeo, this.materials.voidInnerTrack);
+      railR.position.set(cubieSize * 0.39, 0, 0.0004);
+      trimGroup.add(railL, railR);
+
+      parent.add(trimGroup);
+    };
+
+    const layers: StandardLayer[] = [-1, 0, 1];
+    for (const x of layers) {
+      for (const y of layers) {
+        for (const z of layers) {
+          const nonZero = Math.abs(x) + Math.abs(y) + Math.abs(z);
+          // Strictly omit core (0,0,0) and all 6 face centers (nonZero === 1) -> 20 hollow-frame cubies
+          if (nonZero < 2) {
+            continue;
+          }
+
+          const cubieGroup = new THREE.Group();
+          cubieGroup.name = `VoidCubie_${x}_${y}_${z}`;
+          const solvedPos = new THREE.Vector3(
+            x * this.cubieSpacing,
+            y * this.cubieSpacing,
+            z * this.cubieSpacing,
+          );
+          cubieGroup.position.copy(solvedPos);
+
+          const body = new THREE.Mesh(bodyGeo, this.materials.voidCubeBody);
+          body.castShadow = true;
+          body.receiveShadow = true;
+          cubieGroup.add(body);
+
+          // Glossy WCA outer stickers
+          if (y === 1) {
+            this.addTile(
+              cubieGroup,
+              tileGeo,
+              this.materials.voidCubeTiles.white,
+              new THREE.Vector3(0, tileOffset, 0),
+              new THREE.Euler(-Math.PI / 2, 0, 0),
+            );
+          }
+          if (y === -1) {
+            this.addTile(
+              cubieGroup,
+              tileGeo,
+              this.materials.voidCubeTiles.yellow,
+              new THREE.Vector3(0, -tileOffset, 0),
+              new THREE.Euler(Math.PI / 2, 0, 0),
+            );
+          }
+          if (x === 1) {
+            this.addTile(
+              cubieGroup,
+              tileGeo,
+              this.materials.voidCubeTiles.red,
+              new THREE.Vector3(tileOffset, 0, 0),
+              new THREE.Euler(0, Math.PI / 2, 0),
+            );
+          }
+          if (x === -1) {
+            this.addTile(
+              cubieGroup,
+              tileGeo,
+              this.materials.voidCubeTiles.orange,
+              new THREE.Vector3(-tileOffset, 0, 0),
+              new THREE.Euler(0, -Math.PI / 2, 0),
+            );
+          }
+          if (z === 1) {
+            this.addTile(
+              cubieGroup,
+              tileGeo,
+              this.materials.voidCubeTiles.green,
+              new THREE.Vector3(0, 0, tileOffset),
+              new THREE.Euler(0, 0, 0),
+            );
+          }
+          if (z === -1) {
+            this.addTile(
+              cubieGroup,
+              tileGeo,
+              this.materials.voidCubeTiles.blue,
+              new THREE.Vector3(0, 0, -tileOffset),
+              new THREE.Euler(0, Math.PI, 0),
+            );
+          }
+
+          // On the 12 edge cubies (nonZero === 2), add recessed CNC track trims & optical strips
+          // on the 2 inward walls facing the intersecting hollow center tunnels!
+          if (nonZero === 2) {
+            if (x !== 0) {
+              mountTunnelTrim(
+                cubieGroup,
+                new THREE.Vector3(-x, 0, 0),
+                z === 0 ? this.materials.voidStripCyan : this.materials.voidStripAmber,
+              );
+            }
+            if (y !== 0) {
+              mountTunnelTrim(
+                cubieGroup,
+                new THREE.Vector3(0, -y, 0),
+                this.materials.voidStripCyan,
+              );
+            }
+            if (z !== 0) {
+              mountTunnelTrim(
+                cubieGroup,
+                new THREE.Vector3(0, 0, -z),
+                this.materials.voidStripAmber,
+              );
+            }
+          }
+
+          const localMin = new THREE.Vector3(
+            -half - (x === -1 ? tileProtrusion : 0),
+            -half - (y === -1 ? tileProtrusion : 0),
+            -half - (z === -1 ? tileProtrusion : 0),
+          );
+          const localMax = new THREE.Vector3(
+            half + (x === 1 ? tileProtrusion : 0),
+            half + (y === 1 ? tileProtrusion : 0),
+            half + (z === 1 ? tileProtrusion : 0),
+          );
+
+          this.add(cubieGroup);
+          this.cubies.push({
+            group: cubieGroup,
+            coord: {x, y, z},
+            solvedCoord: {x, y, z},
+            solvedPos,
+            localMin,
+            localMax,
+          });
+        }
+      }
+    }
+  }
+
   private addTile(
     parent: THREE.Group,
     geometry: THREE.BufferGeometry,
@@ -638,12 +1083,22 @@ export class RubiksCube extends THREE.Group {
   }
 
   /**
-   * Identifies the cubies belonging to the requested layer strictly by their
+   * Identifies the cubies belonging to the requested layer(s) strictly by their
    * discrete layer coordinates:
    * - 3x3x3 (`classic`, `mirror`): 9 cubies matching `coord[axis] === layer` (`-1`, `0`, `1`).
    * - 3x3x2 (`domino`): 9 cubies on `U` (`y > 0`) / `D` (`y < 0`), or 6 cubies on `L`/`R`/`F`/`B`.
+   * - 4x4x4 (`revenge`): 16 outer (`±1.5`), 28 wide (`±1.5, ±0.5`), or 12 inner (`±0.5`) cubies.
    */
-  getLayerCubies(axis: FaceAxis, layer: FaceLayer): CubieUnit[] {
+  getLayerCubies(
+    axis: FaceAxis,
+    layerOrLayers: FaceLayer | readonly FaceLayer[],
+  ): CubieUnit[] {
+    if (Array.isArray(layerOrLayers)) {
+      return this.cubies.filter((unit) =>
+        layerOrLayers.includes(unit.coord[axis]),
+      );
+    }
+    const layer = layerOrLayers as FaceLayer;
     if (this.puzzleType === 'domino') {
       if (axis === 'y') {
         return this.cubies.filter((unit) =>
@@ -654,15 +1109,23 @@ export class RubiksCube extends THREE.Group {
         layer > 0 ? unit.coord[axis] > 0.5 : unit.coord[axis] < -0.5,
       );
     }
+    if (this.puzzleType === 'revenge' && (layer === 1 || layer === -1)) {
+      const target = (layer > 0 ? 1.5 : -1.5) as FaceLayer;
+      return this.cubies.filter((unit) => unit.coord[axis] === target);
+    }
     return this.cubies.filter((unit) => unit.coord[axis] === layer);
   }
 
   /**
    * Measures exact outer surface extents of the puzzle and every gripped strip
-   * in cube-local space so robotic grippers sit flush on Classic, Mirror, and Domino faces.
+   * in cube-local space so robotic grippers sit flush on Classic, Mirror, Domino, and 4x4x4 Revenge.
    */
   getBoundsSnapshot(): PuzzleBoundsSnapshot {
-    if (this.puzzleType === 'classic') {
+    if (
+      this.puzzleType === 'classic' ||
+      this.puzzleType === 'revenge' ||
+      this.puzzleType === 'void'
+    ) {
       const h = LAB_DIMENSIONS.CUBE_OUTER_HALF;
       const symmetricFace: FaceStripMetrics = {
         stripNormal: h,
@@ -671,7 +1134,7 @@ export class RubiksCube extends THREE.Group {
         jawNeg: h,
       };
       return {
-        puzzleType: 'classic',
+        puzzleType: this.puzzleType,
         minX: -h,
         maxX: h,
         minY: -h,
@@ -879,8 +1342,8 @@ export class RubiksCube extends THREE.Group {
   }
 
   /**
-   * Begins an animated 90-degree face turn for standard cube notation (`U`, `R'`, etc.).
-   * Attaches the 9 target layer cubies to `pivotGroup`.
+   * Begins an animated face/slice turn for standard or 4x4x4 WCA notation
+   * (`U`, `R'`, `Rw`, `u2`, etc.) and attaches the target layer cubies to `pivotGroup`.
    */
   beginMove(notation: CubeMoveNotation): CubeMoveSpec {
     if (this.activeMoveSpec) {
@@ -888,40 +1351,48 @@ export class RubiksCube extends THREE.Group {
     }
     const spec = getMoveSpec(notation);
     this.activeMoveSpec = spec;
-    this.beginFaceTurn(spec.axis, spec.layer);
+    const targetLayers = getTargetLayersForMove(spec, this.puzzleType);
+    this.beginFaceTurn(spec.axis, targetLayers);
     return spec;
   }
 
   /**
    * Updates the active pivot rotation smoothly using eased progress `t ∈ [0, 1]`.
    */
-  setActiveMoveProgress(easedProgress: number): void {
+  setActiveMoveProgress(easedProgress: number, angleSign: 1 | -1 = 1): void {
     if (!this.activeMoveSpec) return;
     this.pivotGroup.rotation.set(0, 0, 0);
     this.pivotGroup.rotation[this.activeMoveSpec.axis] =
-      this.activeMoveSpec.angleRad * easedProgress;
+      this.activeMoveSpec.angleRad * angleSign * easedProgress;
   }
 
   /**
-   * Commits the active face turn, snaps all moved cubies to exact integer grid
+   * Commits the active face turn, snaps all moved cubies to exact discrete grid
    * coordinates, exact 90-degree orthogonal quaternions, and zero-drift local positions,
    * and appends to `moveHistory`.
    */
-  commitActiveMove(recordHistory = true): void {
+  commitActiveMove(
+    recordHistory = true,
+    historyOverride?: CubeMoveNotation,
+  ): void {
     if (!this.activeMoveSpec) return;
     const spec = this.activeMoveSpec;
     this.activeMoveSpec = null;
     this.commitFaceTurn(spec.axis, spec.quarterTurns);
     if (recordHistory) {
-      this.moveHistory.push(spec.notation);
+      this.moveHistory.push(historyOverride ?? spec.notation);
     }
   }
 
   /** Convenience helper for instant deterministic execution (used in tests/solvers). */
-  applyMoveInstant(notation: CubeMoveNotation, recordHistory = true): void {
+  applyMoveInstant(
+    notation: CubeMoveNotation,
+    recordHistory = true,
+    historyOverride?: CubeMoveNotation,
+  ): void {
     this.beginMove(notation);
     this.setActiveMoveProgress(1);
-    this.commitActiveMove(recordHistory);
+    this.commitActiveMove(recordHistory, historyOverride);
   }
 
   getMoveHistory(): readonly CubeMoveNotation[] {
@@ -941,9 +1412,76 @@ export class RubiksCube extends THREE.Group {
     const identity = new THREE.Quaternion();
     const normal = new THREE.Vector3();
     const expected = new THREE.Vector3();
+    const revengePitch = this.totalSize / 4;
 
     for (const unit of this.cubies) {
       const {x, y, z} = unit.solvedCoord;
+
+      if (this.puzzleType === 'revenge') {
+        const outerAxes =
+          (Math.abs(x) === 1.5 ? 1 : 0) +
+          (Math.abs(y) === 1.5 ? 1 : 0) +
+          (Math.abs(z) === 1.5 ? 1 : 0);
+
+        if (outerAxes >= 2) {
+          // 8 corners & 24 chiral wing edges have unique solved slots and identity orientations
+          if (unit.coord.x !== x || unit.coord.y !== y || unit.coord.z !== z) {
+            return false;
+          }
+          if (unit.group.position.distanceTo(unit.solvedPos) > 1e-6) {
+            return false;
+          }
+          if (unit.group.quaternion.angleTo(identity) > 1e-4) {
+            return false;
+          }
+        } else {
+          // 24 single-color center tiles must sit on their exact solved face plane with matching outward normal
+          const expectedPosX = unit.coord.x * revengePitch;
+          const expectedPosY = unit.coord.y * revengePitch;
+          const expectedPosZ = unit.coord.z * revengePitch;
+          if (
+            Math.abs(unit.group.position.x - expectedPosX) > 1e-6 ||
+            Math.abs(unit.group.position.y - expectedPosY) > 1e-6 ||
+            Math.abs(unit.group.position.z - expectedPosZ) > 1e-6
+          ) {
+            return false;
+          }
+          if (Math.abs(x) === 1.5) {
+            if (
+              unit.coord.x !== x ||
+              Math.abs(unit.coord.y) !== 0.5 ||
+              Math.abs(unit.coord.z) !== 0.5
+            ) {
+              return false;
+            }
+            expected.set(Math.sign(x), 0, 0);
+          } else if (Math.abs(y) === 1.5) {
+            if (
+              unit.coord.y !== y ||
+              Math.abs(unit.coord.x) !== 0.5 ||
+              Math.abs(unit.coord.z) !== 0.5
+            ) {
+              return false;
+            }
+            expected.set(0, Math.sign(y), 0);
+          } else {
+            if (
+              unit.coord.z !== z ||
+              Math.abs(unit.coord.x) !== 0.5 ||
+              Math.abs(unit.coord.y) !== 0.5
+            ) {
+              return false;
+            }
+            expected.set(0, 0, Math.sign(z));
+          }
+          normal.copy(expected).applyQuaternion(unit.group.quaternion);
+          if (normal.dot(expected) < 0.9999) {
+            return false;
+          }
+        }
+        continue;
+      }
+
       // 1. Exact grid slot & zero-drift local position
       if (unit.coord.x !== x || unit.coord.y !== y || unit.coord.z !== z) {
         return false;
@@ -983,15 +1521,18 @@ export class RubiksCube extends THREE.Group {
   }
 
   /**
-   * Attaches the 9 cubies of `(axis, layer)` to `pivotGroup` so callers can
-   * smoothly animate `pivotGroup.rotation[axis]` from `0` to `±Math.PI / 2`.
+   * Attaches the cubies of `(axis, layerOrLayers)` to `pivotGroup` so callers can
+   * smoothly animate `pivotGroup.rotation[axis]` from `0` to `±Math.PI / 2` or `±Math.PI`.
    */
-  beginFaceTurn(axis: FaceAxis, layer: FaceLayer): THREE.Group {
+  beginFaceTurn(
+    axis: FaceAxis,
+    layerOrLayers: FaceLayer | readonly FaceLayer[],
+  ): THREE.Group {
     this.pivotGroup.rotation.set(0, 0, 0);
     this.pivotGroup.position.set(0, 0, 0);
     this.updateMatrixWorld(true);
 
-    this.activeLayerCubies = this.getLayerCubies(axis, layer);
+    this.activeLayerCubies = this.getLayerCubies(axis, layerOrLayers);
     for (const unit of this.activeLayerCubies) {
       this.pivotGroup.attach(unit.group);
     }
@@ -1000,9 +1541,9 @@ export class RubiksCube extends THREE.Group {
 
   /**
    * Commits a finished face turn back into the cube root and enforces strict
-   * zero-drift snapping on discrete grid coordinates (-1, 0, 1), exact
-   * 90-degree orthogonal quaternions, and exact recomputed local positions
-   * (`solvedPos.applyQuaternion(snappedQuat)`).
+   * zero-drift snapping on discrete grid coordinates (`-1, 0, 1` or half-integer
+   * `-1.5, -0.5, 0.5, 1.5`), exact 90-degree orthogonal quaternions, and zero-drift
+   * local positions.
    */
   commitFaceTurn(axis: FaceAxis, quarterTurns: number): void {
     const angle = quarterTurns * (Math.PI / 2);
@@ -1010,20 +1551,36 @@ export class RubiksCube extends THREE.Group {
     this.pivotGroup.rotation[axis] = angle;
     this.updateMatrixWorld(true);
 
+    const revengePitch = this.totalSize / 4;
+
     for (const unit of this.activeLayerCubies) {
       this.attach(unit.group);
 
-      // 1. Rotate discrete integer coordinates cleanly (works identically for Classic & Mirror)
+      // 1. Rotate discrete coordinates cleanly across integer & half-integer lattices
       rotateCoordExact90(unit.coord, axis, quarterTurns);
 
       // 2. Snap quaternion to exact orthogonal 90-degree matrix (zero drift!)
       snapQuaternionToExact90(unit.group.quaternion);
       unit.group.rotation.setFromQuaternion(unit.group.quaternion);
 
-      // 3. Recompute exact local position directly from solvedPos * snappedQuat (0.000mm drift!)
-      unit.group.position
-        .copy(unit.solvedPos)
-        .applyQuaternion(unit.group.quaternion);
+      // 3. Enforce zero-drift local coordinates
+      if (this.puzzleType === 'revenge') {
+        unit.coord.x = (Math.round(unit.coord.x - 0.5) + 0.5) as FaceLayer;
+        unit.coord.y = (Math.round(unit.coord.y - 0.5) + 0.5) as FaceLayer;
+        unit.coord.z = (Math.round(unit.coord.z - 0.5) + 0.5) as FaceLayer;
+        unit.group.position.set(
+          (Math.round(unit.group.position.x / revengePitch - 0.5) + 0.5) *
+            revengePitch,
+          (Math.round(unit.group.position.y / revengePitch - 0.5) + 0.5) *
+            revengePitch,
+          (Math.round(unit.group.position.z / revengePitch - 0.5) + 0.5) *
+            revengePitch,
+        );
+      } else {
+        unit.group.position
+          .copy(unit.solvedPos)
+          .applyQuaternion(unit.group.quaternion);
+      }
     }
 
     this.pivotGroup.rotation.set(0, 0, 0);

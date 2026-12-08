@@ -30,6 +30,20 @@ export interface LabMaterialLibrary {
     'white' | 'yellow' | 'red' | 'orange' | 'blue' | 'green',
     THREE.MeshPhysicalMaterial
   >;
+  revengeCubeCore: THREE.MeshStandardMaterial;
+  revengeInternalCore: THREE.MeshStandardMaterial;
+  revengeCubeTiles: Record<
+    'white' | 'yellow' | 'red' | 'orange' | 'blue' | 'green',
+    THREE.MeshPhysicalMaterial
+  >;
+  voidCubeBody: THREE.MeshStandardMaterial;
+  voidInnerTrack: THREE.MeshStandardMaterial;
+  voidStripCyan: THREE.MeshStandardMaterial;
+  voidStripAmber: THREE.MeshStandardMaterial;
+  voidCubeTiles: Record<
+    'white' | 'yellow' | 'red' | 'orange' | 'blue' | 'green',
+    THREE.MeshPhysicalMaterial
+  >;
   dispose: () => void;
 }
 
@@ -506,6 +520,92 @@ export function createLabMaterials(maxAnisotropy: number): LabMaterialLibrary {
     green: makeDominoTileMaterial(0x10b981),
   };
 
+  // Precision Carbon-Magnetic 4x4x4 Speedcube: matte carbon-black beveled shells,
+  // dark anodized metallic internal spherical core, and competition clearcoat WCA tiles.
+  const revengeCubeCore = new THREE.MeshStandardMaterial({
+    color: 0x0b0e13,
+    roughness: 0.52,
+    metalness: 0.14,
+  });
+
+  const revengeInternalCore = new THREE.MeshStandardMaterial({
+    color: 0x1c2430,
+    roughness: 0.34,
+    metalness: 0.86,
+  });
+
+  const makeRevengeTileMaterial = (hex: number) =>
+    new THREE.MeshPhysicalMaterial({
+      color: hex,
+      roughness: 0.11,
+      metalness: 0.02,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.06,
+      reflectivity: 0.9,
+    });
+
+  const revengeCubeTiles = {
+    white: makeRevengeTileMaterial(0xf8fafc),
+    yellow: makeRevengeTileMaterial(0xfacc15),
+    red: makeRevengeTileMaterial(0xe11d2e),
+    orange: makeRevengeTileMaterial(0xff6b12),
+    blue: makeRevengeTileMaterial(0x1d4ed8),
+    green: makeRevengeTileMaterial(0x16a34a),
+  };
+
+  // 3x3x3 CNC Hollow Void Cube: brushed dark-titanium metallic shells,
+  // machined CNC inner tunnel tracks, subtle cyan/amber optical alignment strips,
+  // and high-contrast glossy WCA outer stickers.
+  const voidCubeBody = new THREE.MeshStandardMaterial({
+    color: 0x222a36,
+    metalness: 0.78,
+    roughness: 0.28,
+    bumpMap: brushedBump,
+    bumpScale: 0.0012,
+  });
+
+  const voidInnerTrack = new THREE.MeshStandardMaterial({
+    color: 0x64748b,
+    metalness: 0.9,
+    roughness: 0.22,
+    bumpMap: brushedBump,
+    bumpScale: 0.0009,
+  });
+
+  const voidStripCyan = new THREE.MeshStandardMaterial({
+    color: 0x38bdf8,
+    emissive: 0x0ea5e9,
+    emissiveIntensity: 1.55,
+    metalness: 0.2,
+    roughness: 0.25,
+  });
+
+  const voidStripAmber = new THREE.MeshStandardMaterial({
+    color: 0xfbbf24,
+    emissive: 0xf59e0b,
+    emissiveIntensity: 1.35,
+    metalness: 0.2,
+    roughness: 0.25,
+  });
+
+  const makeVoidTileMaterial = (hex: number) =>
+    new THREE.MeshPhysicalMaterial({
+      color: hex,
+      roughness: 0.12,
+      metalness: 0.03,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.07,
+    });
+
+  const voidCubeTiles = {
+    white: makeVoidTileMaterial(0xf8fafc),
+    yellow: makeVoidTileMaterial(0xfacc15),
+    red: makeVoidTileMaterial(0xef4444),
+    orange: makeVoidTileMaterial(0xf97316),
+    blue: makeVoidTileMaterial(0x2563eb),
+    green: makeVoidTileMaterial(0x16a34a),
+  };
+
   const allMaterials: THREE.Material[] = [
     tableTop,
     tableEdge,
@@ -526,6 +626,14 @@ export function createLabMaterials(maxAnisotropy: number): LabMaterialLibrary {
     ...Object.values(mirrorCubeTiles),
     dominoCubeCore,
     ...Object.values(dominoCubeTiles),
+    revengeCubeCore,
+    revengeInternalCore,
+    ...Object.values(revengeCubeTiles),
+    voidCubeBody,
+    voidInnerTrack,
+    voidStripCyan,
+    voidStripAmber,
+    ...Object.values(voidCubeTiles),
   ];
   const allTextures: THREE.Texture[] = [
     gridMap,
@@ -556,6 +664,14 @@ export function createLabMaterials(maxAnisotropy: number): LabMaterialLibrary {
     mirrorCubeTiles,
     dominoCubeCore,
     dominoCubeTiles,
+    revengeCubeCore,
+    revengeInternalCore,
+    revengeCubeTiles,
+    voidCubeBody,
+    voidInnerTrack,
+    voidStripCyan,
+    voidStripAmber,
+    voidCubeTiles,
     dispose() {
       for (const mat of allMaterials) mat.dispose();
       for (const tex of allTextures) tex.dispose();

@@ -4,13 +4,20 @@ import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
 import * as xb from 'xrblocks';
 
 import {AnimationController} from './AnimationController';
+import {RoboticsAudio} from './audio';
 import type {CubeMoveNotation} from './cubeMoves';
 import {LAB_DIMENSIONS} from './kinematics';
+import {ManualTwistController} from './ManualTwistController';
 import {createLabMaterials, type LabMaterialLibrary} from './materials';
 import {RoboticArm} from './RoboticArm';
 import {RubiksCube} from './RubiksCube';
-import {ServoAudio} from './ServoAudio';
-import type {MachineSnapshot, MotionSpeed, PuzzleType} from './types';
+import type {
+  CameraPreset,
+  InteractionMode,
+  MachineSnapshot,
+  MotionSpeed,
+  PuzzleType,
+} from './types';
 
 const DEFAULT_CAMERA_POS = new THREE.Vector3(0, 1.66, 0.38);
 const DEFAULT_CAMERA_TARGET = new THREE.Vector3(
@@ -24,25 +31,34 @@ const DEFAULT_CAMERA_TARGET = new THREE.Vector3(
  * - Industrial workbench table with precision grid & recessed circular resting pad
  * - Studio PBR lighting rig + RoomEnvironment reflections + depth fog
  * - Symmetrical left & right articulated mechanical robotic arms
- * - 27-cubie modular RubiksCube
+ * - 5-variant modular RubiksCube (Classic 3x3, Mirror, 3x3x2 Domino, 4x4x4 Revenge, Void Cube)
+ * - Direct 3D raycasted Manual Drag-to-Twist + Multi-Camera Lab Director
  * - Smooth damped OrbitControls (desktop) + Spatial UICard (XR headset)
  */
 export class WorkbenchScene extends xb.Script {
   private readonly isSoftwareGl: boolean;
   private readonly onSnapshotCallback?: (snapshot: MachineSnapshot) => void;
+  private readonly onCameraPresetChange?: (preset: CameraPreset) => void;
 
   private materials!: LabMaterialLibrary;
   private leftArm!: RoboticArm;
   private rightArm!: RoboticArm;
   private rubiksCube!: RubiksCube;
   private cubeShadowMesh!: THREE.Mesh;
-  private audio!: ServoAudio;
+  private audio!: RoboticsAudio;
   private controller!: AnimationController;
+  private manualTwistController: ManualTwistController | null = null;
   private controls: OrbitControls | null = null;
   private envRenderTarget: THREE.WebGLRenderTarget | null = null;
 
-  // Smooth camera reset state (cancelled immediately on manual OrbitControls interaction)
-  private resettingCamera = false;
+  // Multi-Camera Lab Director state (cancels cleanly on manual OrbitControls drag)
+  private cameraPreset: CameraPreset = 'overview';
+  private cameraTrackingActive = false;
+  private directorClock = 0;
+  private readonly desiredCamPos = new THREE.Vector3().copy(DEFAULT_CAMERA_POS);
+  private readonly desiredCamTarget = new THREE.Vector3().copy(
+    DEFAULT_CAMERA_TARGET,
+  );
   private readonly ownedGeometries: THREE.BufferGeometry[] = [];
   private readonly ownedMaterials: THREE.Material[] = [];
 
@@ -60,11 +76,13 @@ export class WorkbenchScene extends xb.Script {
     isSoftwareGl: boolean;
     onSnapshot?: (snapshot: MachineSnapshot) => void;
     onXrVisibilityChange?: (inXr: boolean) => void;
+    onCameraPresetChange?: (preset: CameraPreset) => void;
   }) {
     super();
     this.isSoftwareGl = options.isSoftwareGl;
     this.onSnapshotCallback = options.onSnapshot;
     this.onXrVisibilityChange = options.onXrVisibilityChange;
+    this.onCameraPresetChange = options.onCameraPresetChange;
   }
 
   init(): void {
@@ -100,13 +118,13 @@ export class WorkbenchScene extends xb.Script {
     scene.fog = new THREE.FogExp2(bgHex, 0.14);
 
     this.materials = createLabMaterials(maxAnisotropy);
-    this.audio = new ServoAudio();
+    this.audio = new RoboticsAudio();
 
     this.setupLighting();
     this.buildLabEnvironment();
     this.buildIndustrialWorkbench();
 
-    // Create symmetrical industrial robotic arms & modular 27-cubie Rubik's Cube
+    // Create symmetrical industrial robotic arms & modular Rubik's Cube
     this.leftArm = new RoboticArm('left', this.materials);
     this.rightArm = new RoboticArm('right', this.materials);
     this.rubiksCube = new RubiksCube(this.materials);
@@ -151,12 +169,16 @@ export class WorkbenchScene extends xb.Script {
             ? 'Next: Mirror Cube'
             : snapshot.puzzleType === 'mirror'
               ? 'Next: 3x3x2 Domino'
-              : 'Next: Classic 3x3';
+              : snapshot.puzzleType === 'domino'
+                ? 'Next: 4x4x4 Revenge'
+                : snapshot.puzzleType === 'revenge'
+                  ? 'Next: Void Cube'
+                  : 'Next: Classic 3x3';
         this.xrPuzzleButton.disabled = snapshot.puzzleSwitcherDisabled;
       }
     });
 
-    // Frame camera heroically and attach smooth damped OrbitControls for desktop
+    // Frame camera heroically and attach smooth damped OrbitControls + Manual Twist raycaster
     camera.fov = 42;
     camera.near = 0.05;
     camera.far = 40;
@@ -166,6 +188,15 @@ export class WorkbenchScene extends xb.Script {
 
     if (renderer instanceof THREE.WebGLRenderer) {
       this.setupOrbitControls(camera, renderer.domElement);
+      if (this.controls) {
+        this.manualTwistController = new ManualTwistController({
+          domElement: renderer.domElement,
+          camera,
+          controls: this.controls,
+          rubiksCube: this.rubiksCube,
+          controller: this.controller,
+        });
+      }
     }
   }
 
@@ -454,7 +485,15 @@ export class WorkbenchScene extends xb.Script {
       onClick: () => {
         const cur = this.controller?.getPuzzleType() ?? 'classic';
         const next: PuzzleType =
-          cur === 'classic' ? 'mirror' : cur === 'mirror' ? 'domino' : 'classic';
+          cur === 'classic'
+            ? 'mirror'
+            : cur === 'mirror'
+              ? 'domino'
+              : cur === 'domino'
+                ? 'revenge'
+                : cur === 'revenge'
+                  ? 'void'
+                  : 'classic';
         this.requestPuzzleSwitch(next);
       },
     });
@@ -508,12 +547,18 @@ export class WorkbenchScene extends xb.Script {
     controls.panSpeed = 0.65;
     controls.rotateSpeed = 0.72;
     controls.zoomSpeed = 0.85;
-    controls.minDistance = 0.65;
+    controls.minDistance = 0.42;
     controls.maxDistance = 3.2;
-    controls.minPolarAngle = 0.2;
-    controls.maxPolarAngle = Math.PI * 0.485;
+    controls.minPolarAngle = 0.14;
+    controls.maxPolarAngle = Math.PI * 0.49;
     controls.addEventListener('start', () => {
-      this.resettingCamera = false;
+      // Immediately yield camera director / preset tracking when user manually orbits
+      const wasDirector = this.cameraPreset === 'director';
+      this.cameraTrackingActive = false;
+      if (wasDirector) {
+        this.cameraPreset = 'overview';
+        this.onCameraPresetChange?.('overview');
+      }
     });
     controls.update();
     this.controls = controls;
@@ -521,12 +566,14 @@ export class WorkbenchScene extends xb.Script {
 
   onXRSessionStarted(): void {
     if (this.controls) this.controls.enabled = false;
+    this.manualTwistController?.setEnabled(false);
     if (this.xrCard) this.xrCard.visible = true;
     this.onXrVisibilityChange?.(true);
   }
 
   onXRSessionEnded(): void {
     if (this.controls) this.controls.enabled = true;
+    this.manualTwistController?.setEnabled(true);
     if (this.xrCard) this.xrCard.visible = false;
     this.onXrVisibilityChange?.(false);
   }
@@ -551,6 +598,18 @@ export class WorkbenchScene extends xb.Script {
     return this.controller?.requestPuzzleSwitch(target) ?? false;
   }
 
+  setInteractionMode(mode: InteractionMode): boolean {
+    return this.controller?.setInteractionMode(mode) ?? false;
+  }
+
+  undoManualTwist(): boolean {
+    return this.controller?.undoManualTwist() ?? false;
+  }
+
+  triggerManualScrambleAndSolve(): boolean {
+    return this.controller?.triggerManualScrambleAndSolve() ?? false;
+  }
+
   setSpeedMultiplier(speed: MotionSpeed): void {
     this.controller?.setSpeedMultiplier(speed);
   }
@@ -559,19 +618,44 @@ export class WorkbenchScene extends xb.Script {
     return this.rubiksCube?.isSolved() ?? true;
   }
 
-  resetCameraView(): void {
-    if (!this.controls) return;
-    if (this.isSoftwareGl) {
-      xb.core.camera.position.copy(DEFAULT_CAMERA_POS);
-      this.controls.target.copy(DEFAULT_CAMERA_TARGET);
+  getCameraPreset(): CameraPreset {
+    return this.cameraPreset;
+  }
+
+  /**
+   * Switches between the 4 Multi-Camera Lab Director presets:
+   * - `'overview'`: Classic hero workbench perspective
+   * - `'macro'`: Tight low-angle Macro Clamp Cam tracking live cube height + Void Cube tunnels
+   * - `'overhead'`: High-angle Overhead Telemetry view of dual-arm kinematics
+   * - `'director'`: Smooth damped orbital Auto-Director cross-gliding during scramble/solve
+   */
+  setCameraPreset(preset: CameraPreset): void {
+    this.cameraPreset = preset;
+    this.cameraTrackingActive = true;
+    this.onCameraPresetChange?.(preset);
+
+    if (this.isSoftwareGl && this.controls && preset !== 'director') {
+      this.computeDesiredCameraPose(preset);
+      xb.core.camera.position.copy(this.desiredCamPos);
+      this.controls.target.copy(this.desiredCamTarget);
       this.controls.update();
-    } else {
-      this.resettingCamera = true;
     }
+  }
+
+  resetCameraView(): void {
+    this.setCameraPreset('overview');
   }
 
   toggleMute(): boolean {
     return this.audio.toggleMuted();
+  }
+
+  setAudioVolume(vol: number): void {
+    this.audio.setVolume(vol);
+  }
+
+  getAudioVolume(): number {
+    return this.audio.getVolume();
   }
 
   getAnimationController(): AnimationController {
@@ -582,9 +666,64 @@ export class WorkbenchScene extends xb.Script {
     return this.rubiksCube;
   }
 
+  private computeDesiredCameraPose(preset: CameraPreset): void {
+    const cz = LAB_DIMENSIONS.TABLE_CENTER_Z;
+    const cubeX = this.rubiksCube ? this.rubiksCube.position.x : 0;
+    const cubeY = this.rubiksCube
+      ? this.rubiksCube.position.y
+      : LAB_DIMENSIONS.CUBE_REST_Y;
+
+    if (preset === 'overview') {
+      this.desiredCamPos.copy(DEFAULT_CAMERA_POS);
+      this.desiredCamTarget.copy(DEFAULT_CAMERA_TARGET);
+      return;
+    }
+
+    if (preset === 'macro') {
+      // Tight low-angle hero framing tracking live cube height so clamps & Void Cube hollow tunnels pop cleanly above bottom HUD
+      this.desiredCamPos.set(cubeX + 0.30, cubeY + 0.11, cz + 0.56);
+      this.desiredCamTarget.set(cubeX * 0.65, cubeY - 0.028, cz);
+      return;
+    }
+
+    if (preset === 'overhead') {
+      // Elevated metrology overhead view showing full arm linkage geometry & top face
+      this.desiredCamPos.set(0, 2.26, cz + 0.36);
+      this.desiredCamTarget.set(0, Math.max(LAB_DIMENSIONS.CUBE_REST_Y, cubeY), cz);
+      return;
+    }
+
+    // Auto-Director: smooth damped spline cross-glide tailored to live robotics state
+    const state = this.controller?.getSnapshot().state ?? 'STANDBY';
+    const isAction =
+      state === 'SCRAMBLING' ||
+      state === 'SOLVING' ||
+      state === 'CELEBRATING' ||
+      state === 'LIFTING';
+    const speed = isAction ? 0.48 : 0.22;
+    const t = this.directorClock * speed;
+
+    const azimuth = Math.sin(t) * 0.62;
+    const radius = isAction
+      ? 0.72 + Math.sin(t * 1.4) * 0.14
+      : 0.94 + Math.cos(t * 0.8) * 0.08;
+    const elevation = isAction
+      ? cubeY + 0.24 + Math.sin(t * 0.9 + 0.5) * 0.14
+      : cubeY + 0.54 + Math.sin(t * 0.7) * 0.08;
+
+    this.desiredCamPos.set(
+      cubeX * 0.4 + Math.sin(azimuth) * radius,
+      Math.max(LAB_DIMENSIONS.TABLE_TOP_Y + 0.14, elevation),
+      cz + Math.cos(azimuth) * radius,
+    );
+    this.desiredCamTarget.set(cubeX * 0.55, cubeY + 0.02, cz);
+  }
+
   update(): void {
     const maxFrameDt = this.isSoftwareGl ? 1.0 : 0.1;
     const dt = Math.min(xb.getDeltaTime(), maxFrameDt);
+    this.directorClock += dt;
+
     const maxSlice = this.isSoftwareGl ? 0.06 : 0.1;
     let remaining = dt;
     while (remaining > 1e-6) {
@@ -598,17 +737,24 @@ export class WorkbenchScene extends xb.Script {
       xb.core.renderer.xr.isPresenting;
 
     if (this.controls && !isPresenting) {
-      if (this.resettingCamera) {
-        const alpha = 1 - Math.exp(-6.5 * dt);
-        xb.core.camera.position.lerp(DEFAULT_CAMERA_POS, alpha);
-        this.controls.target.lerp(DEFAULT_CAMERA_TARGET, alpha);
+      const continuousTrack =
+        this.cameraPreset === 'macro' || this.cameraPreset === 'director';
+
+      if (this.cameraTrackingActive || continuousTrack) {
+        this.computeDesiredCameraPose(this.cameraPreset);
+        const dampSpeed = this.cameraPreset === 'director' ? 3.2 : 6.2;
+        const alpha = 1 - Math.exp(-dampSpeed * dt);
+        xb.core.camera.position.lerp(this.desiredCamPos, alpha);
+        this.controls.target.lerp(this.desiredCamTarget, alpha);
+
         if (
-          xb.core.camera.position.distanceTo(DEFAULT_CAMERA_POS) < 0.005 &&
-          this.controls.target.distanceTo(DEFAULT_CAMERA_TARGET) < 0.005
+          !continuousTrack &&
+          xb.core.camera.position.distanceTo(this.desiredCamPos) < 0.004 &&
+          this.controls.target.distanceTo(this.desiredCamTarget) < 0.004
         ) {
-          xb.core.camera.position.copy(DEFAULT_CAMERA_POS);
-          this.controls.target.copy(DEFAULT_CAMERA_TARGET);
-          this.resettingCamera = false;
+          xb.core.camera.position.copy(this.desiredCamPos);
+          this.controls.target.copy(this.desiredCamTarget);
+          this.cameraTrackingActive = false;
         }
       }
       this.controls.update();
@@ -616,6 +762,7 @@ export class WorkbenchScene extends xb.Script {
   }
 
   dispose(): void {
+    this.manualTwistController?.dispose();
     this.unsubscribeController?.();
     this.controller?.dispose();
     this.controls?.dispose();

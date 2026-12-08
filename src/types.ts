@@ -1,6 +1,10 @@
 import type {CubeMoveNotation} from './cubeMoves';
 
-export type PuzzleType = 'classic' | 'mirror' | 'domino';
+export type PuzzleType = 'classic' | 'mirror' | 'domino' | 'revenge' | 'void';
+
+export type InteractionMode = 'robot' | 'manual';
+
+export type CameraPreset = 'overview' | 'macro' | 'overhead' | 'director';
 
 export type MachineState =
   | 'STANDBY'
@@ -26,11 +30,11 @@ export type ArmLedMode =
 
 export type ArmSide = 'left' | 'right';
 
-export type MotionSpeed = 0.5 | 1 | 2;
+export type MotionSpeed = number;
 
 export type FaceAxis = 'x' | 'y' | 'z';
 export type StandardLayer = -1 | 0 | 1;
-export type FaceLayer = -1 | -0.5 | 0 | 0.5 | 1;
+export type FaceLayer = -1.5 | -1 | -0.5 | 0 | 0.5 | 1 | 1.5;
 
 export interface CubieCoord {
   x: FaceLayer;
@@ -118,9 +122,20 @@ export interface SolveProgress {
   currentMove: CubeMoveNotation;
 }
 
+export interface TelemetrySnapshot {
+  puzzleLabel: string;
+  activeMoveNotation: string;
+  tps: number;
+  solveTimerSec: number;
+  movesCompleted: number;
+  movesRemaining: number;
+  bestSolveSec: number | null;
+}
+
 export interface MachineSnapshot {
   state: MachineState;
   puzzleType: PuzzleType;
+  interactionMode: InteractionMode;
   statusLabel: string;
   ledMode: ArmLedMode;
   isBusy: boolean;
@@ -132,6 +147,8 @@ export interface MachineSnapshot {
   isComputingSolve: boolean;
   showComputingStatus: boolean;
   isSolvedBadge: boolean;
+  isManualTwisting: boolean;
+  canUndoManual: boolean;
   primaryButtonLabel: string;
   primaryButtonDisabled: boolean;
   scrambleButtonLabel: string;
@@ -145,6 +162,7 @@ export interface MachineSnapshot {
   scrambleProgress: ScrambleProgress | null;
   solveProgress: SolveProgress | null;
   moveHistoryCount: number;
+  telemetry: TelemetrySnapshot;
 }
 
 export const MACHINE_STATUS_LABELS: Record<MachineState, string> = {

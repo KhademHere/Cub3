@@ -2,11 +2,13 @@ import Cube from 'cubejs';
 
 import {
   computeOptimizedSolution,
+  getMoveSpec,
+  getTargetLayersForMove,
   parseSingmasterMoves,
   type CubeMoveNotation,
 } from './cubeMoves';
 import type {SolverWorkerRequest, SolverWorkerResponse} from './solverWorker';
-import type {PuzzleType} from './types';
+import type {FaceAxis, FaceLayer, PuzzleType} from './types';
 
 // =============================================================================
 // 1. 3x3x2 DOMINO CUBOID LOGICAL STATE & FAST TWO-PHASE OPTIMAL SOLVER
@@ -541,22 +543,200 @@ export function solveDominoState(state: DominoShadowState): CubeMoveNotation[] {
 }
 
 // =============================================================================
-// 2. UNIFIED SHADOW LOGICAL STATE TRACKER (CLASSIC 3x3, MIRROR CUBE, 3x3x2 DOMINO)
+// 1b. 4x4x4 RUBIK'S REVENGE EXACT 56-CUBIE SHADOW LOGICAL STATE
+// =============================================================================
+
+interface RevengeShadowPiece {
+  readonly sx: FaceLayer;
+  readonly sy: FaceLayer;
+  readonly sz: FaceLayer;
+  readonly isCenter: boolean;
+  x: FaceLayer;
+  y: FaceLayer;
+  z: FaceLayer;
+  /** Row-major 3x3 exact integer rotation matrix (entries strictly in {-1, 0, 1}). */
+  m00: number;
+  m01: number;
+  m02: number;
+  m10: number;
+  m11: number;
+  m12: number;
+  m20: number;
+  m21: number;
+  m22: number;
+}
+
+function createInitialRevengePieces(): RevengeShadowPiece[] {
+  const layers: readonly FaceLayer[] = [-1.5, -0.5, 0.5, 1.5];
+  const pieces: RevengeShadowPiece[] = [];
+  for (const x of layers) {
+    for (const y of layers) {
+      for (const z of layers) {
+        if (Math.abs(x) === 0.5 && Math.abs(y) === 0.5 && Math.abs(z) === 0.5) {
+          continue;
+        }
+        const outerCount =
+          (Math.abs(x) === 1.5 ? 1 : 0) +
+          (Math.abs(y) === 1.5 ? 1 : 0) +
+          (Math.abs(z) === 1.5 ? 1 : 0);
+        pieces.push({
+          sx: x,
+          sy: y,
+          sz: z,
+          isCenter: outerCount === 1,
+          x,
+          y,
+          z,
+          m00: 1,
+          m01: 0,
+          m02: 0,
+          m10: 0,
+          m11: 1,
+          m12: 0,
+          m20: 0,
+          m21: 0,
+          m22: 1,
+        });
+      }
+    }
+  }
+  return pieces;
+}
+
+function rotatePieceExact90(
+  p: RevengeShadowPiece,
+  axis: FaceAxis,
+  quarterTurns: number,
+): void {
+  const steps = ((quarterTurns % 4) + 4) % 4;
+  for (let s = 0; s < steps; s++) {
+    const {x, y, z} = p;
+    if (axis === 'x') {
+      // +90 deg around +X: (x, y, z) -> (x, -z, y)
+      p.y = (-z || 0) as FaceLayer;
+      p.z = (y || 0) as FaceLayer;
+      const r10 = p.m10,
+        r11 = p.m11,
+        r12 = p.m12;
+      p.m10 = -p.m20;
+      p.m11 = -p.m21;
+      p.m12 = -p.m22;
+      p.m20 = r10;
+      p.m21 = r11;
+      p.m22 = r12;
+    } else if (axis === 'y') {
+      // +90 deg around +Y: (x, y, z) -> (z, y, -x)
+      p.x = (z || 0) as FaceLayer;
+      p.z = (-x || 0) as FaceLayer;
+      const r00 = p.m00,
+        r01 = p.m01,
+        r02 = p.m02;
+      p.m00 = p.m20;
+      p.m01 = p.m21;
+      p.m02 = p.m22;
+      p.m20 = -r00;
+      p.m21 = -r01;
+      p.m22 = -r02;
+    } else {
+      // +90 deg around +Z: (x, y, z) -> (-y, x, z)
+      p.x = (-y || 0) as FaceLayer;
+      p.y = (x || 0) as FaceLayer;
+      const r00 = p.m00,
+        r01 = p.m01,
+        r02 = p.m02;
+      p.m00 = -p.m10;
+      p.m01 = -p.m11;
+      p.m02 = -p.m12;
+      p.m10 = r00;
+      p.m11 = r01;
+      p.m12 = r02;
+    }
+  }
+}
+
+export class RevengeShadowState {
+  private pieces: RevengeShadowPiece[];
+
+  constructor(pieces?: RevengeShadowPiece[]) {
+    this.pieces = pieces
+      ? pieces.map((p) => ({...p}))
+      : createInitialRevengePieces();
+  }
+
+  reset(): void {
+    this.pieces = createInitialRevengePieces();
+  }
+
+  clone(): RevengeShadowState {
+    return new RevengeShadowState(this.pieces);
+  }
+
+  applyMove(notation: CubeMoveNotation): this {
+    const spec = getMoveSpec(notation);
+    const layers = getTargetLayersForMove(spec, 'revenge');
+    for (const p of this.pieces) {
+      if (layers.includes(p[spec.axis])) {
+        rotatePieceExact90(p, spec.axis, spec.quarterTurns);
+      }
+    }
+    return this;
+  }
+
+  applyMoves(moves: readonly CubeMoveNotation[]): this {
+    for (const move of moves) {
+      this.applyMove(move);
+    }
+    return this;
+  }
+
+  isSolved(): boolean {
+    for (const p of this.pieces) {
+      if (!p.isCenter) {
+        if (
+          p.x !== p.sx ||
+          p.y !== p.sy ||
+          p.z !== p.sz ||
+          p.m00 !== 1 ||
+          p.m11 !== 1 ||
+          p.m22 !== 1
+        ) {
+          return false;
+        }
+      } else {
+        // Single-color center tile: verify it sits on the exact original face with outward normal preserved
+        if (Math.abs(p.sx) === 1.5) {
+          if (p.x !== p.sx || p.m00 !== 1) return false;
+        } else if (Math.abs(p.sy) === 1.5) {
+          if (p.y !== p.sy || p.m11 !== 1) return false;
+        } else {
+          if (p.z !== p.sz || p.m22 !== 1) return false;
+        }
+      }
+    }
+    return true;
+  }
+}
+
+// =============================================================================
+// 2. UNIFIED SHADOW LOGICAL STATE TRACKER (CLASSIC, MIRROR, DOMINO, 4x4x4 REVENGE)
 // =============================================================================
 
 /**
  * Maintains an exact logical shadow state for the active puzzle without reading
- * 3D tile colors (so monochrome Mirror Cube and 3x3x2 Domino are tracked identically).
+ * 3D tile colors (so Classic 3x3, Mirror Cube, 3x3x2 Domino, and 4x4x4 Revenge
+ * are tracked identically and race-free).
  */
 export class PuzzleShadowState {
   private puzzleType: PuzzleType;
   private cube3x3: Cube;
   private domino: DominoShadowState;
+  private revenge: RevengeShadowState;
 
   constructor(puzzleType: PuzzleType = 'classic') {
     this.puzzleType = puzzleType;
     this.cube3x3 = new Cube();
     this.domino = new DominoShadowState();
+    this.revenge = new RevengeShadowState();
   }
 
   getPuzzleType(): PuzzleType {
@@ -569,11 +749,14 @@ export class PuzzleShadowState {
     }
     this.cube3x3 = new Cube();
     this.domino.reset();
+    this.revenge.reset();
   }
 
   applyMove(move: CubeMoveNotation): this {
     if (this.puzzleType === 'domino') {
       this.domino.applyMove(move);
+    } else if (this.puzzleType === 'revenge') {
+      this.revenge.applyMove(move);
     } else {
       this.cube3x3.move(move);
     }
@@ -591,6 +774,9 @@ export class PuzzleShadowState {
     if (this.puzzleType === 'domino') {
       return this.domino.isSolved();
     }
+    if (this.puzzleType === 'revenge') {
+      return this.revenge.isSolved();
+    }
     return this.cube3x3.isSolved();
   }
 
@@ -602,10 +788,15 @@ export class PuzzleShadowState {
     return this.domino.clone();
   }
 
+  getRevengeState(): RevengeShadowState {
+    return this.revenge.clone();
+  }
+
   clone(): PuzzleShadowState {
     const copy = new PuzzleShadowState(this.puzzleType);
     copy.cube3x3 = this.cube3x3.clone();
     copy.domino = this.domino.clone();
+    copy.revenge = this.revenge.clone();
     return copy;
   }
 
@@ -649,10 +840,14 @@ export function solve3x3FaceletsSync(facelets: string): CubeMoveNotation[] {
  */
 export function solveShadowStateSync(
   shadowState: PuzzleShadowState,
+  fallbackMoveHistory: readonly CubeMoveNotation[] = [],
 ): CubeMoveNotation[] {
   if (shadowState.isSolved()) return [];
   if (shadowState.getPuzzleType() === 'domino') {
     return solveDominoState(shadowState.getDominoState());
+  }
+  if (shadowState.getPuzzleType() === 'revenge') {
+    return computeOptimizedSolution(fallbackMoveHistory, 'revenge');
   }
   return solve3x3FaceletsSync(shadowState.to3x3Facelets());
 }
@@ -741,6 +936,8 @@ export class CubeSolverService {
       if (puzzleType === 'domino') {
         // Yield one microtask/frame-friendly tick so UI updates remain crisp
         candidate = solveDominoState(snapshot.getDominoState());
+      } else if (puzzleType === 'revenge') {
+        candidate = computeOptimizedSolution(fallbackMoveHistory, 'revenge');
       } else {
         candidate = await this.solve3x3Async(snapshot.to3x3Facelets(), timeoutMs);
       }

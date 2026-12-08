@@ -1,6 +1,7 @@
 import {
   ContinuousScrambleGenerator,
   computeOptimizedSolution,
+  getInnerDecomposition,
   getMoveSpec,
   type CubeMoveNotation,
   type CubeMoveSpec,
@@ -20,6 +21,7 @@ import {
   isMachineBusy,
   type ArmJointAngles,
   type FaceStripMetrics,
+  type InteractionMode,
   type MachineSnapshot,
   type MachineState,
   type MotionSpeed,
@@ -28,6 +30,7 @@ import {
   type ScrambleButtonMode,
   type ScrambleProgress,
   type SolveProgress,
+  type TelemetrySnapshot,
   type Vec3,
 } from './types';
 
@@ -55,10 +58,19 @@ export const DEFAULT_DURATIONS: ChoreographyDurations = {
 
 export interface ActiveFaceTurnFrame {
   move: CubeMoveNotation;
-  /** Monotonic ID uniquely identifying this individual face turn execution. */
+  /** Monotonic ID uniquely identifying this individual physical layer turn execution. */
   turnId: number;
-  /** Smooth eased progress ∈ [0, 1] of the 90-degree layer twist. */
+  /** Smooth eased progress ∈ [0, 1] of the layer twist. */
   easedProgress: number;
+  /** Optional angular direction override (-1 for 180-deg counter-outer return). */
+  angleSign?: 1 | -1;
+}
+
+export interface CommittedMoveEvent {
+  /** Physical layer turn committed to RubiksCube (e.g. 'Rw' or "R'" for inner 'r'). */
+  physicalMove: CubeMoveNotation;
+  /** Logical move recorded in moveHistory & shadowState (null on phase 1 of 2-phase inner move). */
+  logicalMove: CubeMoveNotation | null;
 }
 
 export interface ChoreographyFrame {
@@ -76,8 +88,10 @@ export interface ChoreographyFrame {
   cubeLiftHeight: number;
   /** Present while a face layer is actively being twisted by a clamped gripper wrist. */
   activeFaceTurn: ActiveFaceTurnFrame | null;
-  /** Moves whose twist phase finished during this step() call (ordered). */
+  /** Logical moves whose full manipulation finished during this step() call (ordered). */
   committedMoves: CubeMoveNotation[];
+  /** Physical layer turn commit events (1 per outer/wide move, 2 per decomposed inner slice move). */
+  committedPhysicalMoves: CommittedMoveEvent[];
   /** Whether committed moves in this frame should be appended to RubiksCube moveHistory. */
   committedMovesRecordHistory: boolean;
   /** True on the exact frame a solve completes so RubiksCube clears moveHistory. */
@@ -91,6 +105,9 @@ interface MoveSubStep {
   kind: string;
   duration: number;
   isTwist?: boolean;
+  physicalMove?: CubeMoveNotation;
+  recordsLogicalMove?: boolean;
+  angleSign?: 1 | -1;
 }
 
 export function createClassicBoundsSnapshot(): PuzzleBoundsSnapshot {
@@ -146,7 +163,11 @@ function cloneBoundsSnapshot(b: PuzzleBoundsSnapshot): PuzzleBoundsSnapshot {
 
 /** Computes the exact cube center Y so its lowest face/block sits flush on the circular pad. */
 function getCubeRestY(bounds: PuzzleBoundsSnapshot): number {
-  if (bounds.puzzleType === 'classic') {
+  if (
+    bounds.puzzleType === 'classic' ||
+    bounds.puzzleType === 'revenge' ||
+    bounds.puzzleType === 'void'
+  ) {
     return LAB_DIMENSIONS.CUBE_REST_Y;
   }
   return LAB_DIMENSIONS.TABLE_TOP_Y + LAB_DIMENSIONS.PAD_SURFACE_OFFSET + -bounds.minY;
@@ -161,20 +182,46 @@ function getCubeHoldY(bounds: PuzzleBoundsSnapshot): number {
 
 const DOMINO_LOWER_LAYER_Y_OFFSET = -0.036;
 const DOMINO_SHIFT_RETRACT = 0.044;
+const REVENGE_LOWER_HALF_Y_OFFSET = -0.0525;
+const REVENGE_FB_RIGHT_HALF_X_OFFSET = 0.0525;
+const INNER_DETENT_PAUSE_DUR = 0.08;
 
 /**
  * Builds the ordered physical manipulation micro-steps for any move across Classic 3x3,
- * Mirror Cube, and 3x3x2 Domino Cuboid (including 180-degree half-turns `L2/R2/F2/B2` and
- * Domino stationary bottom-layer holding during `U/D`).
+ * Mirror Cube, 3x3x2 Domino Cuboid, and 4x4x4 Rubik's Revenge (outer, symmetric half-cube
+ * wide `Uw/Dw/Lw/Rw/Fw/Bw`, and mechanical 2-phase wide+counter-outer inner slices `u/d/l/r/f/b`).
  */
 function buildMoveSteps(
   spec: CubeMoveSpec,
   puzzleType: PuzzleType = 'classic',
 ): MoveSubStep[] {
   const isDomino = puzzleType === 'domino';
+  const isRevenge = puzzleType === 'revenge';
+  const isRevengeMultiLayer = isRevenge && spec.depth !== 'outer';
+  const innerDecomp = isRevenge ? getInnerDecomposition(spec) : null;
   const twistDur = spec.isHalfTurn ? 0.44 : 0.3;
 
   if (spec.face === 'L' || spec.face === 'R') {
+    if (innerDecomp) {
+      return [
+        {
+          kind: 'lr_twist',
+          duration: twistDur,
+          isTwist: true,
+          physicalMove: innerDecomp.wide,
+          recordsLogicalMove: false,
+        },
+        {kind: 'lr_inner_pause', duration: INNER_DETENT_PAUSE_DUR},
+        {
+          kind: 'lr_inner_return',
+          duration: twistDur,
+          isTwist: true,
+          physicalMove: innerDecomp.counterOuter,
+          recordsLogicalMove: true,
+          angleSign: spec.isHalfTurn ? -1 : 1,
+        },
+      ];
+    }
     return [
       {kind: 'lr_twist', duration: twistDur, isTwist: true},
       {kind: 'lr_open_retract', duration: 0.14},
@@ -184,10 +231,39 @@ function buildMoveSteps(
   }
   if (spec.face === 'U') {
     const uToSideDur = spec.isHalfTurn ? 0.38 : 0.32;
-    if (isDomino) {
-      // Domino has no y=0 middle slice (cut plane sits at y=0). Once Right clamps +Y,
-      // Left shifts cleanly -36mm down onto the stationary bottom layer (y = -0.5) so
-      // it never touches the rotating top layer, then returns to y = 0 after Right reclamps +X.
+    const needsLowerShift = isDomino || isRevengeMultiLayer;
+    if (innerDecomp) {
+      return [
+        {kind: 'u_open_right', duration: 0.14},
+        {kind: 'u_to_top', duration: 0.32},
+        {kind: 'u_clamp_top', duration: 0.14},
+        {kind: 'u_left_shift_down', duration: 0.24},
+        {
+          kind: 'u_twist',
+          duration: twistDur,
+          isTwist: true,
+          physicalMove: innerDecomp.wide,
+          recordsLogicalMove: false,
+        },
+        {kind: 'u_inner_pause', duration: INNER_DETENT_PAUSE_DUR},
+        {
+          kind: 'u_inner_return',
+          duration: twistDur,
+          isTwist: true,
+          physicalMove: innerDecomp.counterOuter,
+          recordsLogicalMove: true,
+          angleSign: spec.isHalfTurn ? -1 : 1,
+        },
+        {kind: 'u_release_top', duration: 0.14},
+        {kind: 'u_to_side', duration: 0.32},
+        {kind: 'u_clamp_side', duration: 0.14},
+        {kind: 'u_left_shift_up', duration: 0.24},
+      ];
+    }
+    if (needsLowerShift) {
+      // Domino & 4x4x4 wide/inner U have an equatorial cut plane at y = 0. Once Right clamps +Y,
+      // Left shifts cleanly down onto the stationary bottom half so it never clips the rotating
+      // upper half, then returns to y = 0 after Right reclamps +X.
       return [
         {kind: 'u_open_right', duration: 0.14},
         {kind: 'u_to_top', duration: 0.32},
@@ -212,7 +288,38 @@ function buildMoveSteps(
   }
   if (spec.face === 'D') {
     const dToSideDur = spec.isHalfTurn ? 0.38 : 0.32;
-    if (isDomino) {
+    const needsLowerShift = isDomino || isRevengeMultiLayer;
+    if (innerDecomp) {
+      return [
+        {kind: 'd_flip_cube', duration: 0.34},
+        {kind: 'd_open_right', duration: 0.14},
+        {kind: 'd_to_top', duration: 0.32},
+        {kind: 'd_clamp_top', duration: 0.14},
+        {kind: 'd_left_shift_down', duration: 0.24},
+        {
+          kind: 'd_twist',
+          duration: twistDur,
+          isTwist: true,
+          physicalMove: innerDecomp.wide,
+          recordsLogicalMove: false,
+        },
+        {kind: 'd_inner_pause', duration: INNER_DETENT_PAUSE_DUR},
+        {
+          kind: 'd_inner_return',
+          duration: twistDur,
+          isTwist: true,
+          physicalMove: innerDecomp.counterOuter,
+          recordsLogicalMove: true,
+          angleSign: spec.isHalfTurn ? -1 : 1,
+        },
+        {kind: 'd_release_top', duration: 0.14},
+        {kind: 'd_to_side', duration: 0.32},
+        {kind: 'd_clamp_side', duration: 0.14},
+        {kind: 'd_left_shift_up', duration: 0.24},
+        {kind: 'd_unflip_cube', duration: 0.34},
+      ];
+    }
+    if (needsLowerShift) {
       return [
         {kind: 'd_flip_cube', duration: 0.34},
         {kind: 'd_open_right', duration: 0.14},
@@ -239,7 +346,65 @@ function buildMoveSteps(
       {kind: 'd_unflip_cube', duration: 0.34},
     ];
   }
-  // F / F' / F2 and B / B' / B2:
+  // F / F' / F2, Fw / Fw' / Fw2, f / f' / f2 and B / B' / B2, Bw / Bw' / Bw2, b / b' / b2:
+  if (innerDecomp) {
+    return [
+      {kind: 'fb_open_right', duration: 0.13},
+      {kind: 'fb_right_to_top', duration: 0.3},
+      {kind: 'fb_clamp_top', duration: 0.13},
+      {kind: 'fb_open_retract_left', duration: 0.15},
+      {kind: 'fb_present_cube', duration: 0.26},
+      {kind: 'fb_advance_clamp_left', duration: 0.15},
+      {kind: 'fb_right_release_top_unwind', duration: 0.13},
+      {kind: 'fb_right_unwind_top', duration: 0.18},
+      {kind: 'fb_right_reclamp_top', duration: 0.13},
+      {
+        kind: 'fb_twist',
+        duration: twistDur,
+        isTwist: true,
+        physicalMove: innerDecomp.wide,
+        recordsLogicalMove: false,
+      },
+      {kind: 'fb_inner_pause', duration: INNER_DETENT_PAUSE_DUR},
+      {
+        kind: 'fb_inner_return',
+        duration: twistDur,
+        isTwist: true,
+        physicalMove: innerDecomp.counterOuter,
+        recordsLogicalMove: true,
+        angleSign: spec.isHalfTurn ? -1 : 1,
+      },
+      {kind: 'fb_right_recenter_top', duration: 0.24},
+      {kind: 'fb_open_retract_left_post', duration: 0.15},
+      {kind: 'fb_restore_cube', duration: 0.26},
+      {kind: 'fb_advance_reclamp_left', duration: 0.15},
+      {kind: 'fb_release_top', duration: 0.13},
+      {kind: 'fb_right_to_side', duration: 0.3},
+      {kind: 'fb_reclamp_right', duration: 0.13},
+    ];
+  }
+  if (isRevengeMultiLayer) {
+    return [
+      {kind: 'fb_open_right', duration: 0.13},
+      {kind: 'fb_right_to_top', duration: 0.3},
+      {kind: 'fb_clamp_top', duration: 0.13},
+      {kind: 'fb_open_retract_left', duration: 0.15},
+      {kind: 'fb_present_cube', duration: 0.26},
+      {kind: 'fb_advance_clamp_left', duration: 0.15},
+      {kind: 'fb_right_release_top_unwind', duration: 0.13},
+      {kind: 'fb_right_unwind_top', duration: 0.18},
+      {kind: 'fb_right_reclamp_top', duration: 0.13},
+      {kind: 'fb_twist', duration: twistDur, isTwist: true},
+      {kind: 'fb_right_recenter_top', duration: 0.24},
+      {kind: 'fb_open_retract_left_post', duration: 0.15},
+      {kind: 'fb_unwind_left_clear', duration: spec.isHalfTurn ? 0.26 : 0.16},
+      {kind: 'fb_restore_cube', duration: 0.26},
+      {kind: 'fb_advance_reclamp_left', duration: 0.15},
+      {kind: 'fb_release_top', duration: 0.13},
+      {kind: 'fb_right_to_side', duration: 0.3},
+      {kind: 'fb_reclamp_right', duration: 0.13},
+    ];
+  }
   return [
     {kind: 'fb_open_right', duration: 0.13},
     {kind: 'fb_right_to_top', duration: 0.3},
@@ -280,6 +445,10 @@ function makeDynamicWaypoints(
   const standbyX = isMirror ? 0.34 : 0.32;
   const leftStandby: Vec3 = {x: -standbyX, y: restY + 0.265, z: z - 0.035};
   const rightStandby: Vec3 = {x: standbyX, y: restY + 0.265, z: z - 0.035};
+
+  // Wide flanking Lab Standby Pose for unobstructed Manual Mode interaction
+  const leftManualStandby: Vec3 = {x: -0.435, y: restY + 0.305, z: z - 0.14};
+  const rightManualStandby: Vec3 = {x: 0.435, y: restY + 0.305, z: z - 0.14};
 
   const ctrl1X = isMirror ? 0.315 : 0.295;
   const ctrl2X = isMirror
@@ -378,6 +547,8 @@ function makeDynamicWaypoints(
     holdY,
     leftStandby,
     rightStandby,
+    leftManualStandby,
+    rightManualStandby,
     leftCtrl1,
     leftCtrl2,
     rightCtrl1,
@@ -442,6 +613,8 @@ export class RoboticsChoreography {
   private stepElapsed = 0;
   private turnIdCounter = 0;
   private currentTurnId = 0;
+  private physicalTurnIdCounter = 0;
+  private activePhysicalTurnId = 0;
   private scrambledFlag = false;
   private justSolvedFlag = false;
   private totalCommittedMoves = 0;
@@ -450,6 +623,25 @@ export class RoboticsChoreography {
   private pendingClearHistory = false;
   private computingSolve = false;
   private showComputingStatus = false;
+
+  // Interactive Manual Mode & Seamless Robot Handoff state
+  private interactionMode: InteractionMode = 'robot';
+  private pendingManualMode = false;
+  private manualPoseBlend = 0; // 0 = standard robot standby, 1 = wide flanking Lab Standby
+  private manualTwisting = false;
+  private canUndoManualFlag = false;
+  private returnToPedestalAfterSolve = false;
+
+  // Live Robotics Telemetry snapshot (updated by AnimationController)
+  private telemetry: TelemetrySnapshot = {
+    puzzleLabel: 'Classic 3x3',
+    activeMoveNotation: '—',
+    tps: 0,
+    solveTimerSec: 0,
+    movesCompleted: 0,
+    movesRemaining: 0,
+    bestSolveSec: null,
+  };
 
   // Scratch vectors to prevent GC allocations during 60fps evaluation
   private readonly _leftPos: Vec3 = {x: 0, y: 0, z: 0};
@@ -526,13 +718,87 @@ export class RoboticsChoreography {
   }
 
   /**
-   * Adjusts choreography playback speed live (0.5x Precision, 1x Smooth, 2x Turbo)
+   * Adjusts choreography playback speed live across Overclock range [0.25x, 4.0x]
    * even mid-scramble or mid-solve without disrupting easing or zero-drift snapping.
    */
   setSpeedMultiplier(speed: MotionSpeed): void {
-    if (this.speedMultiplier === speed) return;
-    this.speedMultiplier = speed;
+    const clamped = Math.round(Math.max(0.25, Math.min(4.0, speed)) * 100) / 100;
+    if (this.speedMultiplier === clamped) return;
+    this.speedMultiplier = clamped;
     this.notify();
+  }
+
+  getInteractionMode(): InteractionMode {
+    return this.interactionMode;
+  }
+
+  /**
+   * Switches between `'robot'` and `'manual'` mode cleanly:
+   * - Entering Manual Mode while HOLDING smoothly puts the cube down first, then retracts
+   *   both robotic arms wide to the flanking Lab Standby Pose.
+   * - Entering Manual Mode while STANDBY immediately glides arms wide open to Lab Standby.
+   */
+  setInteractionMode(mode: InteractionMode): boolean {
+    if (this.computingSolve) return false;
+    if (mode === this.interactionMode && !this.pendingManualMode) {
+      return true;
+    }
+    if (mode === 'manual') {
+      if (this.state === 'HOLDING') {
+        this.pendingManualMode = true;
+        this.pendingMoveQueue = null;
+        this.pendingContinuousScramble = false;
+        this.pendingSolveQueue = null;
+        this.pendingPuzzleSwap = null;
+        this.transitionTo('LOWERING');
+        return true;
+      }
+      if (this.state === 'STANDBY') {
+        this.interactionMode = 'manual';
+        this.pendingManualMode = false;
+        this.notify();
+        return true;
+      }
+      return false;
+    }
+
+    // Returning to Robot Mode
+    this.pendingManualMode = false;
+    if (this.interactionMode !== 'robot') {
+      this.interactionMode = 'robot';
+      this.notify();
+    }
+    return true;
+  }
+
+  /** Updates manual twist status, undo availability, and scramble state from AnimationController. */
+  syncManualState(options: {
+    moveHistoryCount: number;
+    isSolved: boolean;
+    isTwisting: boolean;
+    canUndo: boolean;
+  }): void {
+    this.totalCommittedMoves = options.moveHistoryCount;
+    this.scrambledFlag = !options.isSolved && options.moveHistoryCount > 0;
+    if (options.isSolved && options.moveHistoryCount === 0) {
+      this.justSolvedFlag = false;
+    } else if (options.isSolved) {
+      this.justSolvedFlag = true;
+      this.scrambledFlag = false;
+    } else {
+      this.justSolvedFlag = false;
+    }
+    this.manualTwisting = options.isTwisting;
+    this.canUndoManualFlag = options.canUndo;
+    this.notify();
+  }
+
+  /** Updates live telemetry fields surfaced in the HUD strip. */
+  setTelemetry(next: TelemetrySnapshot, notifyListeners = false): void {
+    this.telemetry = {...next};
+    if (notifyListeners) {
+      this.notify();
+    }
   }
 
   /** Checks whether the cube is currently held in neutral mid-air ready for moves. */
@@ -541,13 +807,17 @@ export class RoboticsChoreography {
   }
 
   /**
-   * Switches between `'classic'` and `'mirror'` puzzles cleanly:
-   * - Ignored while any animation, scramble, solve, or swap is already running.
+   * Switches between all 5 puzzle variants cleanly:
+   * - Ignored while any animation, scramble, solve, swap, or manual twist is running.
    * - If currently in `HOLDING`, smoothly executes Put Down Cube first, then swaps on the pad.
    * - If in `STANDBY`, smoothly animates the swap directly on the resting pad.
    */
   requestPuzzleSwitch(target: PuzzleType): boolean {
-    if (isMachineBusy(this.state) || target === this.puzzleType) {
+    if (
+      isMachineBusy(this.state) ||
+      this.manualTwisting ||
+      target === this.puzzleType
+    ) {
       return false;
     }
     this.computingSolve = false;
@@ -555,6 +825,8 @@ export class RoboticsChoreography {
     this.pendingMoveQueue = null;
     this.pendingContinuousScramble = false;
     this.pendingSolveQueue = null;
+    this.pendingManualMode = false;
+    this.returnToPedestalAfterSolve = false;
 
     if (this.state === 'HOLDING') {
       this.pendingPuzzleSwap = target;
@@ -636,13 +908,21 @@ export class RoboticsChoreography {
         ? 'MIRROR'
         : this.puzzleType === 'domino'
           ? '3x3x2'
-          : null;
+          : this.puzzleType === 'revenge'
+            ? '4x4x4'
+            : this.puzzleType === 'void'
+              ? 'VOID'
+              : null;
     const puzzleStandbyName =
       this.puzzleType === 'mirror'
         ? 'MIRROR CUBE'
         : this.puzzleType === 'domino'
           ? '3x3x2 DOMINO'
-          : null;
+          : this.puzzleType === 'revenge'
+            ? '4x4x4 REVENGE'
+            : this.puzzleType === 'void'
+              ? 'VOID CUBE'
+              : null;
 
     if (isComputingSolve) {
       if (showComputingStatus) {
@@ -701,7 +981,11 @@ export class RoboticsChoreography {
           ? 'MIRROR CUBE'
           : target === 'domino'
             ? '3x3x2 DOMINO'
-            : 'CLASSIC 3x3';
+            : target === 'revenge'
+              ? '4x4x4 REVENGE'
+              : target === 'void'
+                ? 'VOID CUBE'
+                : 'CLASSIC 3x3';
       statusLabel = `SWAPPING • ${targetName}`;
     } else if (isAutoLiftingToSolve) {
       solveButtonLabel = 'Lifting...';
@@ -722,7 +1006,16 @@ export class RoboticsChoreography {
     } else if (this.state === 'HOLDING' && puzzleBadge) {
       statusLabel = `HOLDING — READY • ${puzzleBadge}`;
     } else if (this.state === 'STANDBY') {
-      if (puzzleStandbyName) {
+      if (this.interactionMode === 'manual') {
+        statusLabel = this.scrambledFlag
+          ? `MANUAL — SCRAMBLED (${this.totalCommittedMoves})`
+          : puzzleStandbyName
+            ? `MANUAL • ${puzzleStandbyName}`
+            : 'MANUAL MODE';
+        if (this.scrambledFlag && !this.manualTwisting) {
+          solveButtonLabel = 'Hand to Robot';
+        }
+      } else if (puzzleStandbyName) {
         statusLabel = `STANDBY • ${puzzleStandbyName}`;
       }
       if (this.justSolvedFlag && !this.scrambledFlag) {
@@ -735,12 +1028,18 @@ export class RoboticsChoreography {
       scrambleButtonDisabled = true;
     }
 
+    if (this.manualTwisting) {
+      solveButtonDisabled = true;
+      scrambleButtonDisabled = true;
+    }
+
     return {
       state: this.state,
       puzzleType: this.puzzleType,
+      interactionMode: this.interactionMode,
       statusLabel,
       ledMode: isComputingSolve ? 'solving' : getArmLedMode(this.state),
-      isBusy: this.isBusy(),
+      isBusy: this.isBusy() || this.manualTwisting,
       isHolding: this.isHolding(),
       isScrambled: this.scrambledFlag,
       isScrambling,
@@ -749,19 +1048,26 @@ export class RoboticsChoreography {
       isComputingSolve,
       showComputingStatus,
       isSolvedBadge,
+      isManualTwisting: this.manualTwisting,
+      canUndoManual:
+        this.canUndoManualFlag &&
+        this.state === 'STANDBY' &&
+        !this.isBusy() &&
+        !this.manualTwisting,
       primaryButtonLabel,
-      primaryButtonDisabled: this.isBusy(),
+      primaryButtonDisabled: this.isBusy() || this.manualTwisting,
       scrambleButtonLabel,
       scrambleButtonMode,
       scrambleButtonDisabled,
       solveButtonLabel,
       solveButtonDisabled,
-      puzzleSwitcherDisabled: isMachineBusy(this.state),
+      puzzleSwitcherDisabled: isMachineBusy(this.state) || this.manualTwisting,
       speedMultiplier: this.speedMultiplier,
       phaseProgress,
       scrambleProgress,
       solveProgress,
       moveHistoryCount: this.totalCommittedMoves,
+      telemetry: {...this.telemetry},
     };
   }
 
@@ -778,8 +1084,11 @@ export class RoboticsChoreography {
    * Cleanly ignored while any animation, scramble, solve, or swap is mid-flight.
    */
   triggerPrimaryAction(): boolean {
-    if (this.computingSolve) return false;
+    if (this.computingSolve || this.manualTwisting) return false;
     if (this.state === 'STANDBY') {
+      this.interactionMode = 'robot';
+      this.pendingManualMode = false;
+      this.returnToPedestalAfterSolve = false;
       this.pendingMoveQueue = null;
       this.pendingContinuousScramble = false;
       this.pendingSolveQueue = null;
@@ -788,6 +1097,8 @@ export class RoboticsChoreography {
       return true;
     }
     if (this.state === 'HOLDING') {
+      this.pendingManualMode = false;
+      this.returnToPedestalAfterSolve = false;
       this.pendingMoveQueue = null;
       this.pendingContinuousScramble = false;
       this.pendingSolveQueue = null;
@@ -808,9 +1119,12 @@ export class RoboticsChoreography {
     if (this.state === 'SCRAMBLING') {
       return this.requestStopScramble();
     }
-    if (this.isBusy()) return false;
+    if (this.isBusy() || this.manualTwisting) return false;
 
     if (this.state === 'STANDBY') {
+      this.interactionMode = 'robot';
+      this.pendingManualMode = false;
+      this.returnToPedestalAfterSolve = false;
       this.pendingMoveQueue = null;
       this.pendingSolveQueue = null;
       this.pendingPuzzleSwap = null;
@@ -820,6 +1134,7 @@ export class RoboticsChoreography {
       return true;
     }
     if (this.state === 'HOLDING') {
+      this.returnToPedestalAfterSolve = false;
       this.startContinuousScramble();
       return true;
     }
@@ -887,7 +1202,10 @@ export class RoboticsChoreography {
    * (automatically lifting first if in STANDBY, or reporting solved immediately
    * with zero arm motion when `solution.length === 0`).
    */
-  startPrecomputedSolve(solution: readonly CubeMoveNotation[]): boolean {
+  startPrecomputedSolve(
+    solution: readonly CubeMoveNotation[],
+    options?: {returnToPedestal?: boolean},
+  ): boolean {
     this.computingSolve = false;
     this.showComputingStatus = false;
 
@@ -902,12 +1220,16 @@ export class RoboticsChoreography {
       this.totalCommittedMoves = 0;
       this.solveTotalMoves = 0;
       this.pendingClearHistory = true;
+      this.returnToPedestalAfterSolve = false;
       this.notify();
       return true;
     }
 
     const queue = [...solution];
+    this.returnToPedestalAfterSolve = options?.returnToPedestal === true;
     if (this.state === 'STANDBY') {
+      this.interactionMode = 'robot';
+      this.pendingManualMode = false;
       this.pendingContinuousScramble = false;
       this.pendingMoveQueue = null;
       this.pendingPuzzleSwap = null;
@@ -927,8 +1249,29 @@ export class RoboticsChoreography {
     const safeDt = Math.max(0, Math.min(dt, 0.25));
     this.totalTime += safeDt;
 
+    // Smoothly glide arms between standard STANDBY and wide flanking Manual Lab Standby
+    const targetManualBlend =
+      this.state === 'STANDBY' || this.state === 'SWAPPING'
+        ? this.interactionMode === 'manual'
+          ? 1
+          : 0
+        : 0;
+    const blendRate = 2.4; // ~0.42s smooth glide
+    if (this.manualPoseBlend < targetManualBlend) {
+      this.manualPoseBlend = Math.min(
+        targetManualBlend,
+        this.manualPoseBlend + safeDt * blendRate,
+      );
+    } else if (this.manualPoseBlend > targetManualBlend) {
+      this.manualPoseBlend = Math.max(
+        targetManualBlend,
+        this.manualPoseBlend - safeDt * blendRate,
+      );
+    }
+
     const scaledDt = safeDt * this.speedMultiplier;
     const committedMoves: CubeMoveNotation[] = [];
+    const committedPhysicalMoves: CommittedMoveEvent[] = [];
     let committedMovesRecordHistory = this.state !== 'SOLVING';
     let clearHistoryOnFinish = this.pendingClearHistory;
     this.pendingClearHistory = false;
@@ -936,13 +1279,20 @@ export class RoboticsChoreography {
 
     if (this.state === 'SCRAMBLING' || this.state === 'SOLVING') {
       committedMovesRecordHistory = this.state === 'SCRAMBLING';
-      const solvedNow = this.advanceActiveMove(scaledDt, committedMoves);
+      const solvedNow = this.advanceActiveMove(
+        scaledDt,
+        committedMoves,
+        committedPhysicalMoves,
+      );
       if (solvedNow) {
         clearHistoryOnFinish = true;
       }
     } else if (isMachineBusy(this.state)) {
       this.phaseElapsed += scaledDt;
-      const result = this.advancePhasesIfComplete(committedMoves);
+      const result = this.advancePhasesIfComplete(
+        committedMoves,
+        committedPhysicalMoves,
+      );
       if (result.didSolveMove) {
         committedMovesRecordHistory = false;
       }
@@ -969,6 +1319,7 @@ export class RoboticsChoreography {
       committedMovesRecordHistory,
       clearHistoryOnFinish,
       commitPuzzleSwap,
+      committedPhysicalMoves,
     );
   }
 
@@ -992,11 +1343,13 @@ export class RoboticsChoreography {
     committedMovesRecordHistory = true,
     clearHistoryOnFinish = false,
     commitPuzzleSwap: PuzzleType | null = null,
+    committedPhysicalMoves: CommittedMoveEvent[] = [],
   ): ChoreographyFrame {
     const curBounds = this.activeBounds;
     const preBounds = this.twistStartBounds;
     const wp = makeDynamicWaypoints(preBounds, curBounds);
-    const useDynamicJaws = curBounds.puzzleType !== 'classic';
+    const useDynamicJaws =
+      curBounds.puzzleType === 'mirror' || curBounds.puzzleType === 'domino';
 
     let leftJawOpen = 1;
     let rightJawOpen = 1;
@@ -1020,20 +1373,33 @@ export class RoboticsChoreography {
     this._cubePos.y = wp.restY;
     this._cubePos.z = LAB_DIMENSIONS.TABLE_CENTER_Z;
 
+    const manualEase = easeInOutCubic(this.manualPoseBlend);
+    const activeLeftStandby: Vec3 = {
+      x: lerp(wp.leftStandby.x, wp.leftManualStandby.x, manualEase),
+      y: lerp(wp.leftStandby.y, wp.leftManualStandby.y, manualEase),
+      z: lerp(wp.leftStandby.z, wp.leftManualStandby.z, manualEase),
+    };
+    const activeRightStandby: Vec3 = {
+      x: lerp(wp.rightStandby.x, wp.rightManualStandby.x, manualEase),
+      y: lerp(wp.rightStandby.y, wp.rightManualStandby.y, manualEase),
+      z: lerp(wp.rightStandby.z, wp.rightManualStandby.z, manualEase),
+    };
+    const activeStandbyPitch = lerp(-0.14, -0.22, manualEase);
+
     switch (this.state) {
       case 'STANDBY': {
         const breatheY = Math.sin(this.totalTime * 1.45) * 0.0045;
         const breatheX = Math.cos(this.totalTime * 0.9) * 0.002;
-        this._leftPos.x = wp.leftStandby.x - breatheX;
-        this._leftPos.y = wp.leftStandby.y + breatheY;
-        this._leftPos.z = wp.leftStandby.z;
+        this._leftPos.x = activeLeftStandby.x - breatheX;
+        this._leftPos.y = activeLeftStandby.y + breatheY;
+        this._leftPos.z = activeLeftStandby.z;
 
-        this._rightPos.x = wp.rightStandby.x + breatheX;
-        this._rightPos.y = wp.rightStandby.y + breatheY;
-        this._rightPos.z = wp.rightStandby.z;
+        this._rightPos.x = activeRightStandby.x + breatheX;
+        this._rightPos.y = activeRightStandby.y + breatheY;
+        this._rightPos.z = activeRightStandby.z;
 
-        leftPitch = -0.14;
-        rightPitch = -0.14;
+        leftPitch = activeStandbyPitch;
+        rightPitch = activeStandbyPitch;
         leftJawOpen = 1;
         rightJawOpen = 1;
         break;
@@ -1042,16 +1408,16 @@ export class RoboticsChoreography {
       case 'SWAPPING': {
         const breatheY = Math.sin(this.totalTime * 1.45) * 0.0045;
         const breatheX = Math.cos(this.totalTime * 0.9) * 0.002;
-        this._leftPos.x = wp.leftStandby.x - breatheX;
-        this._leftPos.y = wp.leftStandby.y + breatheY;
-        this._leftPos.z = wp.leftStandby.z;
+        this._leftPos.x = activeLeftStandby.x - breatheX;
+        this._leftPos.y = activeLeftStandby.y + breatheY;
+        this._leftPos.z = activeLeftStandby.z;
 
-        this._rightPos.x = wp.rightStandby.x + breatheX;
-        this._rightPos.y = wp.rightStandby.y + breatheY;
-        this._rightPos.z = wp.rightStandby.z;
+        this._rightPos.x = activeRightStandby.x + breatheX;
+        this._rightPos.y = activeRightStandby.y + breatheY;
+        this._rightPos.z = activeRightStandby.z;
 
-        leftPitch = -0.14;
-        rightPitch = -0.14;
+        leftPitch = activeStandbyPitch;
+        rightPitch = activeStandbyPitch;
         leftJawOpen = 1;
         rightJawOpen = 1;
 
@@ -1074,7 +1440,7 @@ export class RoboticsChoreography {
         const rawT = clamp01(this.phaseElapsed / this.durations.approach);
         const t = easeInOutQuint(rawT);
         evalCubicBezier3(
-          wp.leftStandby,
+          activeLeftStandby,
           wp.leftCtrl1,
           wp.leftCtrl2,
           wp.leftPreClamp,
@@ -1082,14 +1448,14 @@ export class RoboticsChoreography {
           this._leftPos,
         );
         evalCubicBezier3(
-          wp.rightStandby,
+          activeRightStandby,
           wp.rightCtrl1,
           wp.rightCtrl2,
           wp.rightPreClamp,
           t,
           this._rightPos,
         );
-        const pitch = lerp(-0.14, 0, easeInOutCubic(rawT));
+        const pitch = lerp(activeStandbyPitch, 0, easeInOutCubic(rawT));
         leftPitch = pitch;
         rightPitch = pitch;
         leftJawOpen = 1;
@@ -1256,11 +1622,18 @@ export class RoboticsChoreography {
       case 'RETURNING': {
         const rawT = clamp01(this.phaseElapsed / this.durations.returnHome);
         const t = easeInOutQuint(rawT);
+        const targetLeft = this.pendingManualMode
+          ? wp.leftManualStandby
+          : wp.leftStandby;
+        const targetRight = this.pendingManualMode
+          ? wp.rightManualStandby
+          : wp.rightStandby;
+        const targetPitch = this.pendingManualMode ? -0.22 : -0.14;
         evalCubicBezier3(
           wp.leftPreClamp,
           wp.leftCtrl2,
           wp.leftCtrl1,
-          wp.leftStandby,
+          targetLeft,
           t,
           this._leftPos,
         );
@@ -1268,11 +1641,11 @@ export class RoboticsChoreography {
           wp.rightPreClamp,
           wp.rightCtrl2,
           wp.rightCtrl1,
-          wp.rightStandby,
+          targetRight,
           t,
           this._rightPos,
         );
-        const pitch = lerp(0, -0.14, easeInOutCubic(rawT));
+        const pitch = lerp(0, targetPitch, easeInOutCubic(rawT));
         leftPitch = pitch;
         rightPitch = pitch;
         leftJawOpen = 1;
@@ -1311,6 +1684,7 @@ export class RoboticsChoreography {
       cubeLiftHeight: Math.max(0, this._cubePos.y - wp.restY),
       activeFaceTurn,
       committedMoves,
+      committedPhysicalMoves,
       committedMovesRecordHistory,
       clearHistoryOnFinish,
       commitPuzzleSwap,
@@ -1346,6 +1720,7 @@ export class RoboticsChoreography {
   } {
     const isMirror = curBounds.puzzleType === 'mirror';
     const isDomino = curBounds.puzzleType === 'domino';
+    const isRevenge = curBounds.puzzleType === 'revenge';
     const useDynamicJaws = isMirror || isDomino;
     const z = LAB_DIMENSIONS.TABLE_CENTER_Z;
     const holdY = wp.holdY;
@@ -1395,11 +1770,21 @@ export class RoboticsChoreography {
       };
     }
 
+    const isInner = isRevenge && spec.depth === 'inner';
+    const lowerYOffset = isDomino
+      ? DOMINO_LOWER_LAYER_Y_OFFSET
+      : isRevenge && spec.depth !== 'outer'
+        ? REVENGE_LOWER_HALF_Y_OFFSET
+        : 0;
+    const fbRightShiftX =
+      isRevenge && spec.depth !== 'outer' ? REVENGE_FB_RIGHT_HALF_X_OFFSET : 0;
+
     const rawT = clamp01(this.stepElapsed / step.duration);
     const tQuint = easeInOutQuint(rawT);
 
     // Helper for clean 3-stage open-retract -> vertical shift -> advance-clamp on Left arm
-    // (used exclusively for 3x3x2 Domino U/D so Left grips strictly inside the stationary bottom layer).
+    // (used for 3x3x2 Domino U/D and 4x4x4 Revenge wide/inner U/D so Left grips strictly
+    // inside the stationary bottom half below y = 0).
     const evalLeftVerticalRegrip = (
       flushX: number,
       startY: number,
@@ -1425,7 +1810,7 @@ export class RoboticsChoreography {
     };
 
     // -------------------------------------------------------------------------
-    // 1. L / L' / L2 and R / R' / R2: Twist -> Open & Retract Clear -> Unwind -> Approach & Clamp
+    // 1. L / R (Outer, Wide Lw/Rw, and 2-Phase Inner l/r)
     // -------------------------------------------------------------------------
     if (spec.face === 'L' || spec.face === 'R') {
       const isLeft = spec.face === 'L';
@@ -1436,9 +1821,24 @@ export class RoboticsChoreography {
           if (isLeft) leftRoll = twistTarget * tQuint;
           else rightRoll = twistTarget * tQuint;
           activeFaceTurn = {
-            move: spec.notation,
-            turnId: this.currentTurnId,
+            move: step.physicalMove ?? spec.notation,
+            turnId: this.activePhysicalTurnId,
             easedProgress: tQuint,
+            angleSign: step.angleSign,
+          };
+          break;
+        case 'lr_inner_pause':
+          if (isLeft) leftRoll = twistTarget;
+          else rightRoll = twistTarget;
+          break;
+        case 'lr_inner_return':
+          if (isLeft) leftRoll = lerp(twistTarget, 0, tQuint);
+          else rightRoll = lerp(twistTarget, 0, tQuint);
+          activeFaceTurn = {
+            move: step.physicalMove ?? spec.notation,
+            turnId: this.activePhysicalTurnId,
+            easedProgress: tQuint,
+            angleSign: step.angleSign,
           };
           break;
         case 'lr_open_retract': {
@@ -1516,12 +1916,12 @@ export class RoboticsChoreography {
     }
 
     // -------------------------------------------------------------------------
-    // 2. U / U': Left holds stationary slice (y=0 for 3x3, y=-0.5 for Domino), Right twists +Y
+    // 2. U (Outer, Wide Uw, and 2-Phase Inner u)
     // -------------------------------------------------------------------------
     if (spec.face === 'U') {
       const twistTarget = -spec.angleRad;
+      const postTwistRoll = isInner ? 0 : twistTarget;
       const preU = preBounds.faces.U;
-      const dominoLowerY = isDomino ? DOMINO_LOWER_LAYER_Y_OFFSET : 0;
 
       switch (step.kind) {
         case 'u_open_right':
@@ -1580,7 +1980,7 @@ export class RoboticsChoreography {
           evalLeftVerticalRegrip(
             cubePos.x - preL.stripNormal,
             cubePos.y,
-            cubePos.y + DOMINO_LOWER_LAYER_Y_OFFSET,
+            cubePos.y + lowerYOffset,
           );
           if (useDynamicJaws) {
             rightFrontJaw = preU.jawPos;
@@ -1591,7 +1991,7 @@ export class RoboticsChoreography {
           cubePos.x = wp.cubeTopPos.x;
           cubePos.y = wp.cubeTopPos.y;
           leftPos.x = cubePos.x - preL.stripNormal;
-          leftPos.y = cubePos.y + dominoLowerY;
+          leftPos.y = cubePos.y + lowerYOffset;
           rightPos.x = wp.rightTopContactU.x;
           rightPos.y = wp.rightTopContactU.y;
           rightPitch = -Math.PI / 2;
@@ -1601,16 +2001,43 @@ export class RoboticsChoreography {
             rightRearJaw = preU.jawNeg;
           }
           activeFaceTurn = {
-            move: spec.notation,
-            turnId: this.currentTurnId,
+            move: step.physicalMove ?? spec.notation,
+            turnId: this.activePhysicalTurnId,
             easedProgress: tQuint,
+            angleSign: step.angleSign,
+          };
+          break;
+        case 'u_inner_pause':
+          cubePos.x = wp.cubeTopPos.x;
+          cubePos.y = wp.cubeTopPos.y;
+          leftPos.x = cubePos.x - preL.stripNormal;
+          leftPos.y = cubePos.y + lowerYOffset;
+          rightPos.x = wp.rightTopContactU.x;
+          rightPos.y = wp.rightTopContactU.y;
+          rightPitch = -Math.PI / 2;
+          rightRoll = twistTarget;
+          break;
+        case 'u_inner_return':
+          cubePos.x = wp.cubeTopPos.x;
+          cubePos.y = wp.cubeTopPos.y;
+          leftPos.x = cubePos.x - preL.stripNormal;
+          leftPos.y = cubePos.y + lowerYOffset;
+          rightPos.x = wp.rightTopContactU.x;
+          rightPos.y = wp.rightTopContactU.y;
+          rightPitch = -Math.PI / 2;
+          rightRoll = lerp(twistTarget, 0, tQuint);
+          activeFaceTurn = {
+            move: step.physicalMove ?? spec.notation,
+            turnId: this.activePhysicalTurnId,
+            easedProgress: tQuint,
+            angleSign: step.angleSign,
           };
           break;
         case 'u_release_top':
           cubePos.x = wp.cubeTopPos.x;
           cubePos.y = wp.cubeTopPos.y;
           leftPos.x = cubePos.x - preL.stripNormal;
-          leftPos.y = cubePos.y + dominoLowerY;
+          leftPos.y = cubePos.y + lowerYOffset;
           rightPos.x = wp.rightTopContactU.x;
           rightPos.y = lerp(
             wp.rightTopContactU.y,
@@ -1618,7 +2045,7 @@ export class RoboticsChoreography {
             easeInOutQuint(clamp01((rawT - 0.35) / 0.65)),
           );
           rightPitch = -Math.PI / 2;
-          rightRoll = twistTarget;
+          rightRoll = postTwistRoll;
           rightJawOpen = easeInOutCubic(clamp01(rawT / 0.48));
           if (useDynamicJaws) {
             rightFrontJaw = preU.jawPos;
@@ -1629,7 +2056,7 @@ export class RoboticsChoreography {
           cubePos.x = lerp(wp.cubeTopPos.x, 0, tQuint);
           cubePos.y = lerp(wp.cubeTopPos.y, holdY, tQuint);
           leftPos.x = cubePos.x - curL.stripNormal;
-          leftPos.y = cubePos.y + dominoLowerY;
+          leftPos.y = cubePos.y + lowerYOffset;
           evalCubicBezier3(
             wp.rightTopClearU,
             wp.rightTopArc2,
@@ -1639,7 +2066,7 @@ export class RoboticsChoreography {
             rightPos,
           );
           rightPitch = lerp(-Math.PI / 2, 0, easeInOutCubic(clamp01(rawT / 0.86)));
-          rightRoll = lerp(twistTarget, 0, tQuint);
+          rightRoll = lerp(postTwistRoll, 0, tQuint);
           rightJawOpen = 1;
           if (useDynamicJaws) {
             rightFrontJaw = lerp(preU.jawPos, curR.jawPos, tQuint);
@@ -1648,7 +2075,7 @@ export class RoboticsChoreography {
           break;
         case 'u_clamp_side':
           leftPos.x = -curL.stripNormal;
-          leftPos.y = holdY + dominoLowerY;
+          leftPos.y = holdY + lowerYOffset;
           rightPos.x = lerp(
             wp.rightSideClearCur.x,
             wp.rightClampHoldCur.x,
@@ -1666,7 +2093,7 @@ export class RoboticsChoreography {
           rightJawOpen = 0;
           evalLeftVerticalRegrip(
             -curL.stripNormal,
-            holdY + DOMINO_LOWER_LAYER_Y_OFFSET,
+            holdY + lowerYOffset,
             holdY,
           );
           if (useDynamicJaws) {
@@ -1696,15 +2123,15 @@ export class RoboticsChoreography {
     }
 
     // -------------------------------------------------------------------------
-    // 3. D / D': Synchronized 180° Dual-Arm Cube Flip -> Overhead Right Arm Twist
+    // 3. D (Outer, Wide Dw, and 2-Phase Inner d)
     // -------------------------------------------------------------------------
     if (spec.face === 'D') {
       const twistTarget = spec.angleRad;
+      const postTwistRoll = isInner ? 0 : twistTarget;
       const preD = preBounds.faces.D;
       // When cubePitch = PI, cube-local +Z maps to world -Z and -Z maps to world +Z
       const dFrontJaw = preD.jawNeg;
       const dRearJaw = preD.jawPos;
-      const dominoLowerY = isDomino ? DOMINO_LOWER_LAYER_Y_OFFSET : 0;
 
       switch (step.kind) {
         case 'd_flip_cube':
@@ -1780,7 +2207,7 @@ export class RoboticsChoreography {
           evalLeftVerticalRegrip(
             cubePos.x - preL.stripNormal,
             cubePos.y,
-            cubePos.y + DOMINO_LOWER_LAYER_Y_OFFSET,
+            cubePos.y + lowerYOffset,
           );
           if (useDynamicJaws) {
             rightFrontJaw = dFrontJaw;
@@ -1793,7 +2220,7 @@ export class RoboticsChoreography {
           cubePos.x = wp.cubeTopPos.x;
           cubePos.y = wp.cubeTopPos.y;
           leftPos.x = cubePos.x - preL.stripNormal;
-          leftPos.y = cubePos.y + dominoLowerY;
+          leftPos.y = cubePos.y + lowerYOffset;
           rightPos.x = wp.rightTopContactD.x;
           rightPos.y = wp.rightTopContactD.y;
           rightPitch = -Math.PI / 2;
@@ -1803,9 +2230,40 @@ export class RoboticsChoreography {
             rightRearJaw = dRearJaw;
           }
           activeFaceTurn = {
-            move: spec.notation,
-            turnId: this.currentTurnId,
+            move: step.physicalMove ?? spec.notation,
+            turnId: this.activePhysicalTurnId,
             easedProgress: tQuint,
+            angleSign: step.angleSign,
+          };
+          break;
+        case 'd_inner_pause':
+          cubePitch = Math.PI;
+          leftRoll = Math.PI;
+          cubePos.x = wp.cubeTopPos.x;
+          cubePos.y = wp.cubeTopPos.y;
+          leftPos.x = cubePos.x - preL.stripNormal;
+          leftPos.y = cubePos.y + lowerYOffset;
+          rightPos.x = wp.rightTopContactD.x;
+          rightPos.y = wp.rightTopContactD.y;
+          rightPitch = -Math.PI / 2;
+          rightRoll = twistTarget;
+          break;
+        case 'd_inner_return':
+          cubePitch = Math.PI;
+          leftRoll = Math.PI;
+          cubePos.x = wp.cubeTopPos.x;
+          cubePos.y = wp.cubeTopPos.y;
+          leftPos.x = cubePos.x - preL.stripNormal;
+          leftPos.y = cubePos.y + lowerYOffset;
+          rightPos.x = wp.rightTopContactD.x;
+          rightPos.y = wp.rightTopContactD.y;
+          rightPitch = -Math.PI / 2;
+          rightRoll = lerp(twistTarget, 0, tQuint);
+          activeFaceTurn = {
+            move: step.physicalMove ?? spec.notation,
+            turnId: this.activePhysicalTurnId,
+            easedProgress: tQuint,
+            angleSign: step.angleSign,
           };
           break;
         case 'd_release_top':
@@ -1814,7 +2272,7 @@ export class RoboticsChoreography {
           cubePos.x = wp.cubeTopPos.x;
           cubePos.y = wp.cubeTopPos.y;
           leftPos.x = cubePos.x - preL.stripNormal;
-          leftPos.y = cubePos.y + dominoLowerY;
+          leftPos.y = cubePos.y + lowerYOffset;
           rightPos.x = wp.rightTopContactD.x;
           rightPos.y = lerp(
             wp.rightTopContactD.y,
@@ -1822,7 +2280,7 @@ export class RoboticsChoreography {
             easeInOutQuint(clamp01((rawT - 0.35) / 0.65)),
           );
           rightPitch = -Math.PI / 2;
-          rightRoll = twistTarget;
+          rightRoll = postTwistRoll;
           rightJawOpen = easeInOutCubic(clamp01(rawT / 0.48));
           if (useDynamicJaws) {
             rightFrontJaw = dFrontJaw;
@@ -1835,7 +2293,7 @@ export class RoboticsChoreography {
           cubePos.x = lerp(wp.cubeTopPos.x, 0, tQuint);
           cubePos.y = lerp(wp.cubeTopPos.y, holdY, tQuint);
           leftPos.x = cubePos.x - curL.stripNormal;
-          leftPos.y = cubePos.y + dominoLowerY;
+          leftPos.y = cubePos.y + lowerYOffset;
           evalCubicBezier3(
             wp.rightTopClearD,
             wp.rightTopArc2,
@@ -1845,7 +2303,7 @@ export class RoboticsChoreography {
             rightPos,
           );
           rightPitch = lerp(-Math.PI / 2, 0, easeInOutCubic(clamp01(rawT / 0.86)));
-          rightRoll = lerp(twistTarget, -Math.PI, easeInOutCubic(clamp01((rawT - 0.1) / 0.8)));
+          rightRoll = lerp(postTwistRoll, -Math.PI, easeInOutCubic(clamp01((rawT - 0.1) / 0.8)));
           rightJawOpen = 1;
           if (useDynamicJaws) {
             rightFrontJaw = lerp(dFrontJaw, curR.jawPos, tQuint);
@@ -1857,7 +2315,7 @@ export class RoboticsChoreography {
           leftRoll = Math.PI;
           rightRoll = -Math.PI;
           leftPos.x = -curL.stripNormal;
-          leftPos.y = holdY + dominoLowerY;
+          leftPos.y = holdY + lowerYOffset;
           rightPos.x = lerp(
             wp.rightSideClearCur.x,
             wp.rightClampHoldCur.x,
@@ -1878,7 +2336,7 @@ export class RoboticsChoreography {
           rightJawOpen = 0;
           evalLeftVerticalRegrip(
             -curL.stripNormal,
-            holdY + DOMINO_LOWER_LAYER_Y_OFFSET,
+            holdY + lowerYOffset,
             holdY,
           );
           if (useDynamicJaws) {
@@ -1921,11 +2379,13 @@ export class RoboticsChoreography {
     }
 
     // -------------------------------------------------------------------------
-    // 4. F / F' and B / B': Zero-Overlap Overhead Pass-Off & Middle-Slice Regrip
+    // 4. F / B (Outer, Wide Fw/Bw, and 2-Phase Inner f/b)
     // -------------------------------------------------------------------------
     const isFront = spec.face === 'F';
     const presentYaw = isFront ? -Math.PI / 2 : Math.PI / 2;
     const leftTwistTarget = isFront ? -spec.angleRad : spec.angleRad;
+    const postLeftRoll = isInner ? 0 : leftTwistTarget;
+    const rightTopShiftedX = wp.rightTopContactUFB.x + fbRightShiftX;
 
     const preU = preBounds.faces.U;
     const preTargetFace = isFront ? preBounds.faces.F : preBounds.faces.B;
@@ -2075,7 +2535,7 @@ export class RoboticsChoreography {
         cubeYaw = presentYaw;
         leftPos.x = leftAtTargetX;
         leftPos.y = cubePos.y;
-        rightPos.x = wp.rightTopClearU.x;
+        rightPos.x = lerp(wp.rightTopClearU.x, rightTopShiftedX, tQuint);
         rightPos.y = wp.rightTopClearU.y;
         rightPitch = -Math.PI / 2;
         rightRoll = lerp(-presentYaw, 0, tQuint);
@@ -2093,7 +2553,7 @@ export class RoboticsChoreography {
         cubeYaw = presentYaw;
         leftPos.x = leftAtTargetX;
         leftPos.y = cubePos.y;
-        rightPos.x = wp.rightTopContactUFB.x;
+        rightPos.x = rightTopShiftedX;
         rightPos.y = lerp(
           wp.rightTopClearU.y,
           wp.rightTopContactUFB.y,
@@ -2113,7 +2573,7 @@ export class RoboticsChoreography {
         cubePos.x = wp.cubeTopPos.x;
         cubePos.y = wp.cubeTopPos.y;
         cubeYaw = presentYaw;
-        rightPos.x = wp.rightTopContactUFB.x;
+        rightPos.x = rightTopShiftedX;
         rightPos.y = wp.rightTopContactUFB.y;
         rightPitch = -Math.PI / 2;
         rightRoll = 0;
@@ -2127,10 +2587,80 @@ export class RoboticsChoreography {
           leftRearJaw = fbLeftRearJaw;
         }
         activeFaceTurn = {
-          move: spec.notation,
-          turnId: this.currentTurnId,
+          move: step.physicalMove ?? spec.notation,
+          turnId: this.activePhysicalTurnId,
           easedProgress: tQuint,
+          angleSign: step.angleSign,
         };
+        break;
+      case 'fb_inner_pause':
+        cubePos.x = wp.cubeTopPos.x;
+        cubePos.y = wp.cubeTopPos.y;
+        cubeYaw = presentYaw;
+        rightPos.x = rightTopShiftedX;
+        rightPos.y = wp.rightTopContactUFB.y;
+        rightPitch = -Math.PI / 2;
+        rightRoll = 0;
+        leftPos.x = leftAtTargetX;
+        leftPos.y = cubePos.y;
+        leftRoll = leftTwistTarget;
+        break;
+      case 'fb_inner_return':
+        cubePos.x = wp.cubeTopPos.x;
+        cubePos.y = wp.cubeTopPos.y;
+        cubeYaw = presentYaw;
+        rightPos.x = rightTopShiftedX;
+        rightPos.y = wp.rightTopContactUFB.y;
+        rightPitch = -Math.PI / 2;
+        rightRoll = 0;
+        leftPos.x = leftAtTargetX;
+        leftPos.y = cubePos.y;
+        leftRoll = lerp(leftTwistTarget, 0, tQuint);
+        activeFaceTurn = {
+          move: step.physicalMove ?? spec.notation,
+          turnId: this.activePhysicalTurnId,
+          easedProgress: tQuint,
+          angleSign: step.angleSign,
+        };
+        break;
+      case 'fb_right_recenter_top':
+        cubePos.x = wp.cubeTopPos.x;
+        cubePos.y = wp.cubeTopPos.y;
+        cubeYaw = presentYaw;
+        leftPos.x = leftAtTargetX;
+        leftPos.y = cubePos.y;
+        leftRoll = postLeftRoll;
+        leftJawOpen = 0;
+        rightPitch = -Math.PI / 2;
+        rightRoll = 0;
+        if (rawT < 0.34) {
+          const u = rawT / 0.34;
+          rightJawOpen = easeInOutCubic(clamp01(u / 0.5));
+          rightPos.x = rightTopShiftedX;
+          rightPos.y = lerp(
+            wp.rightTopContactUFB.y,
+            wp.rightTopClearU.y,
+            easeInOutQuint(clamp01((u - 0.3) / 0.7)),
+          );
+        } else if (rawT < 0.66) {
+          const u = (rawT - 0.34) / 0.32;
+          rightJawOpen = 1;
+          rightPos.x = lerp(
+            rightTopShiftedX,
+            wp.rightTopContactUFB.x,
+            easeInOutQuint(u),
+          );
+          rightPos.y = wp.rightTopClearU.y;
+        } else {
+          const u = (rawT - 0.66) / 0.34;
+          rightPos.x = wp.rightTopContactUFB.x;
+          rightPos.y = lerp(
+            wp.rightTopClearU.y,
+            wp.rightTopContactUFB.y,
+            easeInOutQuint(clamp01(u / 0.6)),
+          );
+          rightJawOpen = lerp(1, 0, easeInOutCubic(clamp01((u - 0.5) / 0.5)));
+        }
         break;
       case 'fb_open_retract_left_post':
         cubePos.x = wp.cubeTopPos.x;
@@ -2147,7 +2677,7 @@ export class RoboticsChoreography {
           easeInOutQuint(clamp01((rawT - 0.25) / 0.75)),
         );
         leftPos.y = cubePos.y;
-        leftRoll = leftTwistTarget;
+        leftRoll = postLeftRoll;
         if (useDynamicJaws) {
           rightFrontJaw = uFbRightFrontJaw;
           rightRearJaw = uFbRightRearJaw;
@@ -2350,6 +2880,8 @@ export class RoboticsChoreography {
     this.stepElapsed = 0;
     this.turnIdCounter += 1;
     this.currentTurnId = this.turnIdCounter;
+    this.physicalTurnIdCounter += 1;
+    this.activePhysicalTurnId = this.physicalTurnIdCounter;
     this.twistStartBounds = cloneBoundsSnapshot(this.activeBounds);
   }
 
@@ -2360,6 +2892,7 @@ export class RoboticsChoreography {
   private advanceActiveMove(
     dt: number,
     committedMoves: CubeMoveNotation[],
+    committedPhysicalMoves: CommittedMoveEvent[],
   ): boolean {
     this.stepElapsed += dt;
     let solvedNow = false;
@@ -2382,11 +2915,21 @@ export class RoboticsChoreography {
 
       const overflow = this.stepElapsed - step.duration;
       if (step.isTwist && this.currentMoveSpec) {
-        committedMoves.push(this.currentMoveSpec.notation);
-        if (!isSolving) {
-          this.totalCommittedMoves += 1;
-          this.scrambledFlag = true;
+        const physicalMove = step.physicalMove ?? this.currentMoveSpec.notation;
+        const recordsLogical = step.recordsLogicalMove !== false;
+        const logicalMove = recordsLogical
+          ? this.currentMoveSpec.notation
+          : null;
+        committedPhysicalMoves.push({physicalMove, logicalMove});
+        if (logicalMove !== null) {
+          committedMoves.push(logicalMove);
+          if (!isSolving) {
+            this.totalCommittedMoves += 1;
+            this.scrambledFlag = true;
+          }
         }
+        this.physicalTurnIdCounter += 1;
+        this.activePhysicalTurnId = this.physicalTurnIdCounter;
       }
 
       this.currentStepIndex += 1;
@@ -2500,7 +3043,10 @@ export class RoboticsChoreography {
     }
   }
 
-  private advancePhasesIfComplete(committedMoves: CubeMoveNotation[]): {
+  private advancePhasesIfComplete(
+    committedMoves: CubeMoveNotation[],
+    committedPhysicalMoves: CommittedMoveEvent[],
+  ): {
     didSolveMove: boolean;
     solvedNow: boolean;
     commitPuzzleSwap: PuzzleType | null;
@@ -2531,6 +3077,13 @@ export class RoboticsChoreography {
         break;
       }
 
+      // If user requested Manual Mode while HOLDING, Put Down finished -> land in Manual Mode Lab Standby!
+      if (next === 'STANDBY' && this.pendingManualMode) {
+        this.pendingManualMode = false;
+        this.interactionMode = 'manual';
+        this.manualPoseBlend = 1;
+      }
+
       // If user clicked the Puzzle Switcher while HOLDING, Put Down finished -> seamlessly enter SWAPPING!
       if (next === 'STANDBY' && this.pendingPuzzleSwap !== null) {
         this.startSwapTo(this.pendingPuzzleSwap, overflow);
@@ -2542,11 +3095,26 @@ export class RoboticsChoreography {
         this.swapCommitted = false;
       }
 
+      // If solve originated from Manual Mode ("Hand to Robot"), automatically return cube to pedestal after CELEBRATING!
+      if (
+        this.state === 'CELEBRATING' &&
+        next === 'HOLDING' &&
+        this.returnToPedestalAfterSolve
+      ) {
+        this.returnToPedestalAfterSolve = false;
+        this.transitionTo('LOWERING', overflow);
+        continue;
+      }
+
       // Seamless Auto-Lift Integration: once LIFTING reaches HOLDING, immediately start scrambling or solving!
       if (next === 'HOLDING' && this.pendingContinuousScramble) {
         this.startContinuousScramble();
         if (overflow > 0) {
-          this.advanceActiveMove(overflow, committedMoves);
+          this.advanceActiveMove(
+            overflow,
+            committedMoves,
+            committedPhysicalMoves,
+          );
         }
         break;
       }
@@ -2558,7 +3126,11 @@ export class RoboticsChoreography {
         const queued = this.pendingMoveQueue;
         this.startMoveSequence(queued);
         if (overflow > 0) {
-          this.advanceActiveMove(overflow, committedMoves);
+          this.advanceActiveMove(
+            overflow,
+            committedMoves,
+            committedPhysicalMoves,
+          );
         }
         break;
       }
@@ -2571,7 +3143,11 @@ export class RoboticsChoreography {
         this.startSolveSequence(solution);
         didSolveMove = true;
         if (overflow > 0) {
-          solvedNow = this.advanceActiveMove(overflow, committedMoves);
+          solvedNow = this.advanceActiveMove(
+            overflow,
+            committedMoves,
+            committedPhysicalMoves,
+          );
         }
         break;
       }

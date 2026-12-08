@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 
+import {AnimationController} from './AnimationController';
 import {DEFAULT_DURATIONS, RoboticsChoreography} from './animationState';
+import {RoboticsAudio} from './audio';
 import {getMoveSpec, type CubeMoveNotation} from './cubeMoves';
 import {LAB_DIMENSIONS, computeForwardKinematics} from './kinematics';
 import type {LabMaterialLibrary} from './materials';
@@ -592,7 +594,13 @@ function makeMockMaterials(): LabMaterialLibrary {
   );
   return new Proxy({} as LabMaterialLibrary, {
     get: (_target, prop) => {
-      if (prop === 'cubeTiles' || prop === 'mirrorCubeTiles' || prop === 'dominoCubeTiles') {
+      if (
+        prop === 'cubeTiles' ||
+        prop === 'mirrorCubeTiles' ||
+        prop === 'dominoCubeTiles' ||
+        prop === 'revengeCubeTiles' ||
+        prop === 'voidCubeTiles'
+      ) {
         return nestedProxy;
       }
       if (prop === 'dispose') {
@@ -1450,6 +1458,525 @@ test('3x3x2 Domino Cuboid 3D mesh SAT collision audit: zero arm overlap, zero cu
   rightArm.dispose();
   materials.dispose();
 });
+
+test('4-way Puzzle Switcher transitions Classic -> Revenge -> Domino -> Mirror -> Classic cleanly from STANDBY and HOLDING', () => {
+  const choreo = new RoboticsChoreography();
+
+  // Classic -> 4x4x4 Revenge from STANDBY
+  assert.equal(choreo.requestPuzzleSwitch('revenge'), true);
+  assert.equal(choreo.getState(), 'SWAPPING');
+  assert.equal(choreo.getSnapshot().statusLabel, 'SWAPPING • 4x4x4 REVENGE');
+  let committed: string | null = null;
+  let steps = 0;
+  while (choreo.getState() !== 'STANDBY' && steps < 400) {
+    const f = choreo.step(0.02);
+    if (f.commitPuzzleSwap) committed = f.commitPuzzleSwap;
+    steps += 1;
+  }
+  assert.equal(committed, 'revenge');
+  assert.equal(choreo.getPuzzleType(), 'revenge');
+  assert.equal(choreo.getSnapshot().statusLabel, 'STANDBY • 4x4x4 REVENGE');
+
+  // Pick Up 4x4x4 Revenge -> HOLDING, then request switch to Domino -> auto Put Down first!
+  assert.equal(choreo.triggerPrimaryAction(), true);
+  while (choreo.getState() !== 'HOLDING') {
+    choreo.step(0.02);
+  }
+  assert.equal(choreo.getSnapshot().statusLabel, 'HOLDING — READY • 4x4x4');
+  assert.equal(choreo.requestPuzzleSwitch('domino'), true);
+  assert.equal(choreo.getState(), 'LOWERING');
+
+  committed = null;
+  steps = 0;
+  while (choreo.getState() !== 'STANDBY' && steps < 800) {
+    const f = choreo.step(0.02);
+    if (f.commitPuzzleSwap) committed = f.commitPuzzleSwap;
+    steps += 1;
+  }
+  assert.equal(committed, 'domino');
+  assert.equal(choreo.getPuzzleType(), 'domino');
+});
+
+test('4x4x4 Rubik\'s Revenge 3D mesh SAT collision audit: zero arm overlap, zero cubie clipping across outer, wide, and 2-phase inner turns + Auto-Solve', () => {
+  const materials = makeMockMaterials();
+  const leftArm = new RoboticArm('left', materials);
+  const rightArm = new RoboticArm('right', materials);
+  const cube = new RubiksCube(materials, 'revenge');
+  const leftTracked = collectArmMeshes(leftArm);
+  const rightTracked = collectArmMeshes(rightArm);
+
+  const choreo = new RoboticsChoreography();
+  choreo.syncPuzzleBounds(cube.getBoundsSnapshot());
+
+  // Complete coverage of all 3 layer depths (outer, wide, inner) and all 6 faces + CW/CCW/180°
+  const revengeScramble: CubeMoveNotation[] = [
+    'U', "D'", 'L', 'R2', 'F', "B'",
+    'Uw', "Dw'", 'Lw', 'Rw2', 'Fw', "Bw'",
+    'u', "d'", 'l', 'r2', 'f', "b'",
+  ];
+
+  let activeTurnId = -1;
+  let worstArmOverlap = 0;
+  let worstArmDetail = '';
+  let worstCubeOverlap = 0;
+  let worstCubeDetail = '';
+  let lowestArmY = Infinity;
+  let lowestArmDetail = '';
+  let framesChecked = 0;
+  let innerCounterOuterObserved = 0;
+
+  const cubieHalf = new THREE.Vector3();
+  const cubieCenter = new THREE.Vector3();
+
+  const applyAndAudit = (frame: ReturnType<RoboticsChoreography['evaluateFrame']>) => {
+    framesChecked += 1;
+
+    // Mirror exact AnimationController lockstep execution including 2-phase inner moves
+    const recordHistory = frame.committedMovesRecordHistory;
+    if (frame.committedPhysicalMoves.length > 0) {
+      for (const evt of frame.committedPhysicalMoves) {
+        const shouldRecord = recordHistory && evt.logicalMove !== null;
+        if (activeTurnId === -1) {
+          cube.applyMoveInstant(
+            evt.physicalMove,
+            shouldRecord,
+            evt.logicalMove ?? undefined,
+          );
+        } else {
+          cube.commitActiveMove(shouldRecord, evt.logicalMove ?? undefined);
+          activeTurnId = -1;
+        }
+      }
+      choreo.syncPuzzleBounds(cube.getBoundsSnapshot());
+    }
+    if (frame.clearHistoryOnFinish) {
+      cube.clearMoveHistory();
+    }
+    if (frame.activeFaceTurn) {
+      if (activeTurnId !== frame.activeFaceTurn.turnId) {
+        activeTurnId = frame.activeFaceTurn.turnId;
+        cube.beginMove(frame.activeFaceTurn.move);
+      }
+      const sign = frame.activeFaceTurn.angleSign ?? 1;
+      if (sign === -1) {
+        innerCounterOuterObserved += 1;
+      }
+      cube.setActiveMoveProgress(frame.activeFaceTurn.easedProgress, sign);
+    }
+
+    leftArm.applyJointAngles(frame.leftAngles);
+    rightArm.applyJointAngles(frame.rightAngles);
+    cube.position.set(frame.cubePosition.x, frame.cubePosition.y, frame.cubePosition.z);
+    cube.rotation.set(frame.cubePitch, frame.cubeYaw, 0);
+    cube.scale.setScalar(frame.cubeScale);
+
+    leftArm.updateMatrixWorld(true);
+    rightArm.updateMatrixWorld(true);
+    cube.updateMatrixWorld(true);
+
+    const leftOBBs = leftTracked.map((t) => ({t, obb: buildWorldOBB(t)}));
+    const rightOBBs = rightTracked.map((t) => ({t, obb: buildWorldOBB(t)}));
+    const contextTag = `${frame.snapshot.state} (${frame.snapshot.statusLabel})`;
+
+    for (const group of [leftOBBs, rightOBBs]) {
+      for (const {t, obb} of group) {
+        if (!t.checkTabletop) continue;
+        const minY = obbMinY(obb);
+        if (minY < lowestArmY) {
+          lowestArmY = minY;
+          lowestArmDetail = `${obb.label} at ${contextTag}`;
+        }
+      }
+    }
+
+    for (const l of leftOBBs) {
+      for (const r of rightOBBs) {
+        const overlap = obbOverlapDepth(l.obb, r.obb);
+        if (overlap > worstArmOverlap) {
+          worstArmOverlap = overlap;
+          worstArmDetail = `${l.obb.label} vs ${r.obb.label} (${(overlap * 1000).toFixed(2)}mm) at ${contextTag}`;
+        }
+      }
+    }
+
+    const cubieOBBs: OBB3[] = [];
+    for (const unit of cube.cubies) {
+      cubieCenter.addVectors(unit.localMin, unit.localMax).multiplyScalar(0.5);
+      cubieHalf.subVectors(unit.localMax, unit.localMin).multiplyScalar(0.5);
+      cubieOBBs.push(
+        buildBoxOBB(unit.group.name, unit.group.matrixWorld, cubieCenter, [
+          Math.max(0.001, cubieHalf.x - 0.0004),
+          Math.max(0.001, cubieHalf.y - 0.0004),
+          Math.max(0.001, cubieHalf.z - 0.0004),
+        ]),
+      );
+    }
+
+    for (const item of [...leftOBBs, ...rightOBBs]) {
+      for (const cOBB of cubieOBBs) {
+        const overlap = obbOverlapDepth(item.obb, cOBB);
+        if (overlap > worstCubeOverlap) {
+          worstCubeOverlap = overlap;
+          worstCubeDetail = `${item.obb.label} vs ${cOBB.label} (${(overlap * 1000).toFixed(2)}mm) at ${contextTag}`;
+        }
+      }
+    }
+  };
+
+  // 1. Verify 4x4x4 bottom rests dead-flush on pad in STANDBY
+  const initFrame = choreo.evaluateFrame();
+  applyAndAudit(initFrame);
+  const initBounds = cube.getBoundsSnapshot();
+  const bottomWorldY = initFrame.cubePosition.y + initBounds.minY;
+  assert.ok(
+    Math.abs(bottomWorldY - (LAB_DIMENSIONS.TABLE_TOP_Y + LAB_DIMENSIONS.PAD_SURFACE_OFFSET)) < 1e-4,
+    `4x4x4 bottom should rest flush on pad, got ${bottomWorldY.toFixed(5)}`,
+  );
+
+  // 2. Pick Up + 18-move scramble covering all outer, wide, and inner face types
+  assert.equal(choreo.triggerScramble(revengeScramble), true);
+  let steps = 0;
+  while (choreo.getState() !== 'HOLDING' && steps < 12000) {
+    applyAndAudit(choreo.step(0.015));
+    steps += 1;
+  }
+  assert.equal(choreo.getState(), 'HOLDING');
+  assert.equal(cube.isSolved(), false);
+  assert.equal(
+    cube.getMoveHistory().length,
+    revengeScramble.length,
+    'Logical moveHistory must record exactly 1 entry per inner move',
+  );
+  assert.ok(
+    innerCounterOuterObserved > 0,
+    'Expected 2-phase wide+counter-outer inner slice animation to run',
+  );
+
+  // 3. Auto-Solve 4x4x4 back to 100% solved + Celebration
+  assert.equal(choreo.triggerAutoSolve(cube.getMoveHistory()), true);
+  steps = 0;
+  while (steps < 12000) {
+    const f = choreo.step(0.015);
+    applyAndAudit(f);
+    steps += 1;
+    if (f.snapshot.state === 'HOLDING' && f.snapshot.isSolvedBadge) break;
+  }
+  assert.equal(choreo.getState(), 'HOLDING');
+  assert.equal(choreo.getSnapshot().statusLabel, 'HOLDING — SOLVED ✓ • 4x4x4');
+  assert.equal(cube.isSolved(), true, '4x4x4 Rubik\'s Revenge must be 100% solved after Auto-Solve');
+
+  // 4. Put Down solved 4x4x4 cleanly onto resting pad
+  assert.equal(choreo.triggerPrimaryAction(), true);
+  steps = 0;
+  while (choreo.getState() !== 'STANDBY' && steps < 1500) {
+    applyAndAudit(choreo.step(0.015));
+    steps += 1;
+  }
+  assert.equal(choreo.getState(), 'STANDBY');
+
+  assert.ok(framesChecked > 4500, `Expected dense 4x4x4 audit, checked ${framesChecked} frames`);
+  assert.equal(
+    worstArmOverlap,
+    0,
+    `4x4x4 arm-to-arm 3D mesh overlap: ${worstArmDetail}`,
+  );
+  assert.equal(
+    worstCubeOverlap,
+    0,
+    `4x4x4 arm-to-cubie 3D mesh clipping: ${worstCubeDetail}`,
+  );
+  assert.ok(
+    lowestArmY > LAB_DIMENSIONS.TABLE_TOP_Y + 0.03,
+    `4x4x4 arm dipped too close to tabletop: minY=${lowestArmY.toFixed(4)}m (${lowestArmDetail})`,
+  );
+
+  cube.dispose();
+  leftArm.dispose();
+  rightArm.dispose();
+  materials.dispose();
+});
+
+test('3x3x3 CNC Hollow Void Cube 15-axis 3D SAT Collision Audit across 0.25x slow-mo and 4.0x Overclock speeds', () => {
+  const materials = makeMockMaterials();
+  const leftArm = new RoboticArm('left', materials);
+  const rightArm = new RoboticArm('right', materials);
+  const cube = new RubiksCube(materials, 'void');
+
+  const leftTracked = collectArmMeshes(leftArm);
+  const rightTracked = collectArmMeshes(rightArm);
+
+  const choreo = new RoboticsChoreography();
+  choreo.syncPuzzleBounds(cube.getBoundsSnapshot());
+
+  let activeTurnId = -1;
+  let worstArmOverlap = 0;
+  let worstArmDetail = '';
+  let worstCubeOverlap = 0;
+  let worstCubeDetail = '';
+  let lowestArmY = Infinity;
+  let framesChecked = 0;
+
+  const cubieCenter = new THREE.Vector3();
+  const cubieHalf = new THREE.Vector3();
+
+  const applyAndAudit = (frame: ReturnType<RoboticsChoreography['evaluateFrame']>) => {
+    framesChecked += 1;
+
+    const recordHistory = frame.committedMovesRecordHistory;
+    if (frame.committedPhysicalMoves.length > 0) {
+      for (const evt of frame.committedPhysicalMoves) {
+        const shouldRecord = recordHistory && evt.logicalMove !== null;
+        if (activeTurnId === -1) {
+          cube.applyMoveInstant(
+            evt.physicalMove,
+            shouldRecord,
+            evt.logicalMove ?? undefined,
+          );
+        } else {
+          cube.commitActiveMove(shouldRecord, evt.logicalMove ?? undefined);
+          activeTurnId = -1;
+        }
+      }
+      choreo.syncPuzzleBounds(cube.getBoundsSnapshot());
+    }
+    if (frame.clearHistoryOnFinish) {
+      cube.clearMoveHistory();
+    }
+    if (frame.activeFaceTurn) {
+      if (activeTurnId !== frame.activeFaceTurn.turnId) {
+        activeTurnId = frame.activeFaceTurn.turnId;
+        cube.beginMove(frame.activeFaceTurn.move);
+      }
+      cube.setActiveMoveProgress(
+        frame.activeFaceTurn.easedProgress,
+        frame.activeFaceTurn.angleSign ?? 1,
+      );
+    }
+
+    leftArm.applyJointAngles(frame.leftAngles);
+    rightArm.applyJointAngles(frame.rightAngles);
+    cube.position.set(frame.cubePosition.x, frame.cubePosition.y, frame.cubePosition.z);
+    cube.rotation.set(frame.cubePitch, frame.cubeYaw, 0);
+    cube.scale.setScalar(frame.cubeScale);
+
+    leftArm.updateMatrixWorld(true);
+    rightArm.updateMatrixWorld(true);
+    cube.updateMatrixWorld(true);
+
+    const contextTag = `state=${frame.snapshot.state} speed=${frame.snapshot.speedMultiplier}x`;
+
+    const leftOBBs = leftTracked.map((item) => ({item, obb: buildWorldOBB(item)}));
+    const rightOBBs = rightTracked.map((item) => ({item, obb: buildWorldOBB(item)}));
+
+    for (const L of leftOBBs) {
+      if (L.item.checkTabletop) {
+        lowestArmY = Math.min(lowestArmY, obbMinY(L.obb));
+      }
+      for (const R of rightOBBs) {
+        const overlap = obbOverlapDepth(L.obb, R.obb);
+        if (overlap > worstArmOverlap) {
+          worstArmOverlap = overlap;
+          worstArmDetail = `${L.obb.label} vs ${R.obb.label} (${(overlap * 1000).toFixed(2)}mm) at ${contextTag}`;
+        }
+      }
+    }
+    for (const R of rightOBBs) {
+      if (R.item.checkTabletop) {
+        lowestArmY = Math.min(lowestArmY, obbMinY(R.obb));
+      }
+    }
+
+    const cubieOBBs: OBB3[] = [];
+    for (const unit of cube.cubies) {
+      cubieCenter.addVectors(unit.localMin, unit.localMax).multiplyScalar(0.5);
+      cubieHalf.subVectors(unit.localMax, unit.localMin).multiplyScalar(0.5);
+      cubieOBBs.push(
+        buildBoxOBB(unit.group.name, unit.group.matrixWorld, cubieCenter, [
+          Math.max(0.001, cubieHalf.x - 0.0004),
+          Math.max(0.001, cubieHalf.y - 0.0004),
+          Math.max(0.001, cubieHalf.z - 0.0004),
+        ]),
+      );
+    }
+
+    for (const item of [...leftOBBs, ...rightOBBs]) {
+      for (const cOBB of cubieOBBs) {
+        const overlap = obbOverlapDepth(item.obb, cOBB);
+        if (overlap > worstCubeOverlap) {
+          worstCubeOverlap = overlap;
+          worstCubeDetail = `${item.obb.label} vs ${cOBB.label} (${(overlap * 1000).toFixed(2)}mm) at ${contextTag}`;
+        }
+      }
+    }
+  };
+
+  // Verify Overclock speed clamping [0.25, 4.0]
+  choreo.setSpeedMultiplier(0.1);
+  assert.equal(choreo.getSpeedMultiplier(), 0.25);
+  choreo.setSpeedMultiplier(9.5);
+  assert.equal(choreo.getSpeedMultiplier(), 4.0);
+
+  // Run Pick Up + 12-move scramble at 4.0x Overclock, then Auto-Solve at 0.25x & 4.0x
+  const voidScramble: CubeMoveNotation[] = [
+    'R', 'U', 'F', "L'", "D'", 'B', 'U', "R'", 'F', 'D', "B'", 'L',
+  ];
+  choreo.setSpeedMultiplier(4.0);
+  assert.equal(choreo.triggerScramble(voidScramble), true);
+  let steps = 0;
+  while (choreo.getState() !== 'HOLDING' && steps < 4000) {
+    applyAndAudit(choreo.step(0.015));
+    steps += 1;
+  }
+  assert.equal(choreo.getState(), 'HOLDING');
+  assert.equal(cube.isSolved(), false);
+
+  assert.equal(choreo.triggerAutoSolve(cube.getMoveHistory()), true);
+  choreo.setSpeedMultiplier(0.25);
+  for (let i = 0; i < 40; i++) {
+    applyAndAudit(choreo.step(0.02));
+  }
+  choreo.setSpeedMultiplier(4.0);
+  steps = 0;
+  while (steps < 4000) {
+    const f = choreo.step(0.015);
+    applyAndAudit(f);
+    steps += 1;
+    if (f.snapshot.state === 'HOLDING' && f.snapshot.isSolvedBadge) break;
+  }
+  assert.equal(choreo.getState(), 'HOLDING');
+  assert.equal(choreo.getSnapshot().statusLabel, 'HOLDING — SOLVED ✓ • VOID');
+  assert.equal(cube.isSolved(), true);
+
+  assert.equal(choreo.triggerPrimaryAction(), true);
+  steps = 0;
+  while (choreo.getState() !== 'STANDBY' && steps < 1000) {
+    applyAndAudit(choreo.step(0.015));
+    steps += 1;
+  }
+  assert.equal(choreo.getState(), 'STANDBY');
+  assert.ok(framesChecked > 500, `Expected thorough Void Cube SAT audit, got ${framesChecked}`);
+  assert.equal(worstArmOverlap, 0, `Void Cube arm-to-arm overlap: ${worstArmDetail}`);
+  assert.equal(worstCubeOverlap, 0, `Void Cube arm-to-cubie clipping: ${worstCubeDetail}`);
+  assert.ok(
+    lowestArmY > LAB_DIMENSIONS.TABLE_TOP_Y + 0.03,
+    `Void Cube arm dipped too close to tabletop: ${lowestArmY.toFixed(4)}m`,
+  );
+
+  cube.dispose();
+  leftArm.dispose();
+  rightArm.dispose();
+  materials.dispose();
+});
+
+test('Manual Mode retracts arms to wide Lab Standby, executes smooth twists + Undo, and seamlessly Hands to Robot for Auto-Solve + pedestal return', async () => {
+  const materials = makeMockMaterials();
+  const leftArm = new RoboticArm('left', materials);
+  const rightArm = new RoboticArm('right', materials);
+  const cube = new RubiksCube(materials, 'void');
+  const shadowMesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.3, 0.3),
+    materials.contactShadow,
+  );
+  const audio = new RoboticsAudio();
+  const controller = new AnimationController({
+    leftArm,
+    rightArm,
+    rubiksCube: cube,
+    cubeShadowMesh: shadowMesh,
+    audio,
+  });
+
+  try {
+    controller.setSpeedMultiplier(4.0);
+
+    // 1. Enter Manual Mode from STANDBY -> arms blend wide into Lab Standby Pose
+    assert.equal(controller.setInteractionMode('manual'), true);
+    assert.equal(controller.getSnapshot().interactionMode, 'manual');
+    const robotStandbyPos = computeForwardKinematics(
+      'left',
+      controller.choreography.evaluateFrame().leftAngles,
+    ).wrist;
+    for (let i = 0; i < 60; i++) {
+      controller.update(0.02);
+    }
+    const manualStandbyPos = computeForwardKinematics(
+      'left',
+      controller.choreography.evaluateFrame().leftAngles,
+    ).wrist;
+    assert.ok(
+      manualStandbyPos.x < robotStandbyPos.x - 0.05,
+      `Expected left arm to retract wider in Manual Lab Standby (${manualStandbyPos.x.toFixed(3)} vs ${robotStandbyPos.x.toFixed(3)})`,
+    );
+
+    // 2. Execute 6 animated manual twists + undo 2 twists
+    const manualMoves: CubeMoveNotation[] = ['R', 'U', 'F', "L'", 'D', "B'"];
+    for (const move of manualMoves) {
+      assert.equal(controller.executeManualTwist(move), true, `Expected manual twist ${move} to start`);
+      assert.equal(controller.getSnapshot().isManualTwisting, true);
+      for (let i = 0; i < 30; i++) {
+        controller.update(0.02);
+      }
+      assert.equal(controller.getSnapshot().isManualTwisting, false);
+    }
+    assert.equal(cube.isSolved(), false);
+    assert.equal(controller.getSnapshot().canUndoManual, true);
+    assert.equal(cube.getMoveHistory().length, 6);
+
+    for (let u = 0; u < 2; u++) {
+      assert.equal(controller.undoManualTwist(), true);
+      for (let i = 0; i < 30; i++) {
+        controller.update(0.02);
+      }
+    }
+    assert.equal(cube.getMoveHistory().length, 4);
+    assert.equal(cube.isSolved(), false);
+
+    // 3. Hand to Robot: triggerAutoSolve() wakes arms from Lab Standby, solves exact cube, celebrates, and returns cleanly to STANDBY
+    assert.equal(controller.triggerAutoSolve(), true);
+    // Allow async solver promise to resolve
+    for (let tick = 0; tick < 20; tick++) {
+      await new Promise((r) => setTimeout(r, 10));
+      controller.update(0.02);
+      if (controller.getSnapshot().state !== 'STANDBY') break;
+    }
+
+    let steps = 0;
+    let sawSolving = false;
+    let sawCelebrating = false;
+    while (steps < 3000) {
+      controller.update(0.02);
+      const snap = controller.getSnapshot();
+      if (snap.state === 'SOLVING') sawSolving = true;
+      if (snap.state === 'CELEBRATING') sawCelebrating = true;
+      if (sawCelebrating && snap.state === 'STANDBY') break;
+      steps += 1;
+    }
+
+    const finalSnap = controller.getSnapshot();
+    assert.equal(sawSolving, true, 'Expected Robot handoff to enter SOLVING state');
+    assert.equal(sawCelebrating, true, 'Expected Robot handoff to celebrate solve');
+    assert.equal(
+      finalSnap.state,
+      'STANDBY',
+      `Expected solved Void Cube to auto-return to STANDBY pedestal after Manual handoff, got ${finalSnap.state}`,
+    );
+    assert.equal(cube.isSolved(), true, 'Void Cube must be 100% solved after Manual -> Robot handoff');
+    assert.ok(
+      finalSnap.telemetry.bestSolveSec !== null && finalSnap.telemetry.bestSolveSec > 0,
+      'Expected telemetry bestSolveSec to record solve duration',
+    );
+  } finally {
+    controller.dispose();
+    audio.dispose();
+    shadowMesh.geometry.dispose();
+    cube.dispose();
+    leftArm.dispose();
+    rightArm.dispose();
+    materials.dispose();
+  }
+});
+
+
 
 
 

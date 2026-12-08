@@ -87,6 +87,9 @@ async function bootstrap(): Promise<void> {
     onXrVisibilityChange: (inXr) => {
       hud?.setVisible(!inXr);
     },
+    onCameraPresetChange: (preset) => {
+      hud?.updateCameraPreset(preset);
+    },
   });
 
   if (hudRoot) {
@@ -95,9 +98,16 @@ async function bootstrap(): Promise<void> {
       onScramble: () => workbenchScene.toggleScramble(),
       onAutoSolve: () => workbenchScene.triggerAutoSolve(),
       onSelectPuzzle: (puzzle) => workbenchScene.requestPuzzleSwitch(puzzle),
+      onSetInteractionMode: (mode) => workbenchScene.setInteractionMode(mode),
+      onUndoManual: () => workbenchScene.undoManualTwist(),
+      onManualScrambleAndSolve: () =>
+        workbenchScene.triggerManualScrambleAndSolve(),
       onSetSpeed: (speed) => workbenchScene.setSpeedMultiplier(speed),
+      onSelectCameraPreset: (preset) => workbenchScene.setCameraPreset(preset),
       onResetCamera: () => workbenchScene.resetCameraView(),
       onToggleMute: () => workbenchScene.toggleMute(),
+      onSetVolume: (vol) => workbenchScene.setAudioVolume(vol),
+      getInitialVolume: () => 0.72,
       isCubeSolved: () => workbenchScene.isCubeSolved(),
     });
   }
@@ -114,7 +124,8 @@ async function bootstrap(): Promise<void> {
   xb.add(workbenchScene);
   await xb.init(options);
 
-  // Sync HUD with initial STANDBY snapshot right after init
+  // Sync HUD with initial STANDBY snapshot & overview camera preset right after init
+  hud?.updateCameraPreset(workbenchScene.getCameraPreset());
   hud?.updateFromSnapshot(
     workbenchScene.getAnimationController().getSnapshot(),
   );
